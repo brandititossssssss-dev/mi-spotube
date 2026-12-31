@@ -613,6 +613,7 @@ internal fun PanelEstetico(
     nowPlaying: NowPlayingDisplay = koinInject()
 ) {
     LaunchedEffect(Unit) { Estetica.iniciar(database, player, nowPlaying) }
+    Visitante()
     val a = Estetica.ajustes
     var abierto by remember { mutableStateOf(false) }
     Column(
@@ -1206,6 +1207,191 @@ internal fun Superposiciones(
 }
 '''
 
+VISITA = r'''
+package org.spotube.spotube.modules.shell
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.sin
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeSource
+
+private val CARTELES = listOf(
+    "Holi, mi amor. ¿Estás disfrutando de tus canciones? Espero qué si.",
+    "Epa y esas? A ver dame una vuelta.",
+    "Te amo mucho, mi princesa hermosa."
+)
+
+private object Visitas {
+    var ultima = TimeSource.Monotonic.markNow()
+    var turno = 0
+}
+
+/** Al final de la pantalla, sin mover nada del reproductor. */
+private class AbajoAlCentro(private val margen: Int) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize
+    ) = IntOffset(
+        (windowSize.width - popupContentSize.width) / 2,
+        (windowSize.height - popupContentSize.height - margen).coerceAtLeast(0)
+    )
+}
+
+@Composable
+internal fun Visitante() {
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (!visible && Visitas.ultima.elapsedNow() >= 30.minutes) visible = true
+            delay(1000)
+        }
+    }
+    if (!visible) return
+
+    val avance = remember { Animatable(0f) }
+    var corriendo by remember { mutableStateOf(true) }
+    var paso by remember { mutableFloatStateOf(0f) }
+    val frase = remember { CARTELES[Visitas.turno % CARTELES.size] }
+
+    fun terminar() {
+        Visitas.turno++
+        Visitas.ultima = TimeSource.Monotonic.markNow()
+        visible = false
+    }
+
+    LaunchedEffect(Unit) {
+        avance.animateTo(1f, tween(2600, easing = LinearOutSlowInEasing))
+        corriendo = false
+        delay(9000)
+        corriendo = true
+        avance.animateTo(0f, tween(1800))
+        terminar()
+    }
+    LaunchedEffect(corriendo) {
+        while (corriendo) withFrameNanos { paso = (it % 1_000_000_000_000L) / 1_000_000_000f * 16f }
+    }
+
+    val margen = with(androidx.compose.ui.platform.LocalDensity.current) { 72.dp.roundToPx() }
+    Popup(popupPositionProvider = remember(margen) { AbajoAlCentro(margen) }) {
+        Column(
+            Modifier
+                .size(260.dp, 300.dp)
+                .graphicsLayer {
+                    val t = avance.value
+                    scaleX = 0.15f + 0.85f * t
+                    scaleY = 0.15f + 0.85f * t
+                    translationY = -(1f - t) * 260.dp.toPx() - if (corriendo) abs(sin(paso)) * 14.dp.toPx() else 0f
+                    alpha = (t * 4f).coerceAtMost(1f)
+                }
+                .clickable { terminar() },
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            BasicText(
+                frase,
+                modifier = Modifier
+                    .alpha(if (corriendo) 0f else 1f)
+                    .width(250.dp)
+                    .background(Color(0xFFFFF6E9), RoundedCornerShape(18.dp))
+                    .padding(14.dp),
+                style = TextStyle(
+                    color = Color(0xFF5A2340), fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
+                )
+            )
+            Conejito(corriendo, paso, Modifier.weight(1f, fill = false).size(130.dp, 160.dp))
+        }
+    }
+}
+
+/** Conejito propio, dibujado a mano: no usa imágenes. */
+@Composable
+private fun Conejito(corriendo: Boolean, paso: Float, modifier: Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val blanco = Color(0xFFFFFDFB)
+        val rosa = Color(0xFFFF9EBB)
+        val oscuro = Color(0xFF3B2430)
+        val zancada = if (corriendo) sin(paso) else 0f
+        fun ovalo(color: Color, x: Float, y: Float, ancho: Float, alto: Float) =
+            drawOval(color, Offset(w * x - w * ancho / 2, h * y - h * alto / 2), Size(w * ancho, h * alto))
+
+        // Palo del cartel
+        if (!corriendo) drawLine(Color(0xFFB98255), Offset(w * 0.5f, 0f), Offset(w * 0.5f, h * 0.2f), w * 0.05f, StrokeCap.Round)
+        // Orejas
+        ovalo(blanco, 0.33f, 0.2f, 0.17f, 0.34f)
+        ovalo(blanco, 0.67f, 0.2f, 0.17f, 0.34f)
+        ovalo(rosa, 0.33f, 0.21f, 0.08f, 0.24f)
+        ovalo(rosa, 0.67f, 0.21f, 0.08f, 0.24f)
+        // Patitas
+        ovalo(blanco, 0.37f, 0.93f - zancada.coerceAtLeast(0f) * 0.08f, 0.22f, 0.11f)
+        ovalo(blanco, 0.63f, 0.93f - (-zancada).coerceAtLeast(0f) * 0.08f, 0.22f, 0.11f)
+        // Cuerpo y cabeza
+        ovalo(blanco, 0.5f, 0.74f, 0.52f, 0.36f)
+        ovalo(blanco, 0.5f, 0.45f, 0.74f, 0.44f)
+        // Carita
+        ovalo(oscuro, 0.37f, 0.43f, 0.08f, 0.09f)
+        ovalo(oscuro, 0.63f, 0.43f, 0.08f, 0.09f)
+        ovalo(Color.White, 0.385f, 0.415f, 0.028f, 0.028f)
+        ovalo(Color.White, 0.645f, 0.415f, 0.028f, 0.028f)
+        ovalo(rosa.copy(alpha = 0.6f), 0.27f, 0.51f, 0.13f, 0.07f)
+        ovalo(rosa.copy(alpha = 0.6f), 0.73f, 0.51f, 0.13f, 0.07f)
+        ovalo(rosa, 0.5f, 0.5f, 0.07f, 0.04f)
+        drawArc(
+            oscuro, 20f, 140f, false, Offset(w * 0.44f, h * 0.51f), Size(w * 0.12f, h * 0.06f),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(w * 0.02f, cap = StrokeCap.Round)
+        )
+        // Bracitos: se mueven al correr y sostienen un corazón al llegar
+        ovalo(blanco, 0.24f, 0.7f + zancada * 0.05f, 0.14f, 0.18f)
+        ovalo(blanco, 0.76f, 0.7f - zancada * 0.05f, 0.14f, 0.18f)
+        val rojo = Color(0xFFE8456B)
+        ovalo(rojo, 0.455f, 0.72f, 0.12f, 0.08f)
+        ovalo(rojo, 0.545f, 0.72f, 0.12f, 0.08f)
+        drawPath(androidx.compose.ui.graphics.Path().apply {
+            moveTo(w * 0.398f, h * 0.73f)
+            lineTo(w * 0.602f, h * 0.73f)
+            lineTo(w * 0.5f, h * 0.81f)
+            close()
+        }, rojo)
+    }
+}
+'''
+
 def actual(cuerpo, extra=""):
     return ("package org.spotube.spotube.modules.shell\n\n" + extra +
             "import coil3.request.ImageRequest\n\n"
@@ -1223,6 +1409,7 @@ def cambiar(ruta, viejo, nuevo):
 
 escribir(SRC / "commonMain" / PKG / "EsteticaReloj.kt", ESTETICA.lstrip())
 escribir(SRC / "commonMain" / PKG / "EsteticaExtras.kt", EXTRAS.lstrip())
+escribir(SRC / "commonMain" / PKG / "EsteticaVisita.kt", VISITA.lstrip())
 escribir(SRC / "androidMain" / PKG / "EsteticaReloj.android.kt",
          actual("allowHardware(false)", "import coil3.request.allowHardware\n"))
 escribir(SRC / "jvmMain" / PKG / "EsteticaReloj.jvm.kt", actual("this"))
