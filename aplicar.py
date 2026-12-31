@@ -449,42 +449,37 @@ private fun DrawScope.dibujarReloj(p: Float, fase: Float, cayendo: Boolean, tono
                 drawCircle(Color.White.copy(alpha = brilloEstrella * 0.8f), radius = w * 0.006f, center = Offset(x, y))
             }
         }
-        if (cayendo && queda > 0.002f && tipo == 1) {
-            drawLine(arena, Offset(cx, cuello - 4f), Offset(cx, cima), strokeWidth = w * 0.018f, cap = StrokeCap.Round)
-            for (i in 0 until 5) {
-                val t = (fase * 0.7f + i / 5f) % 1f
-                val centro = Offset(cx, cuello + (cima - cuello) * t * t)
-                drawCircle(arena.copy(alpha = 0.3f), radius = w * 0.05f, center = centro)
-                drawCircle(arena, radius = w * 0.028f, center = centro)
-            }
-        } else if (cayendo && queda > 0.002f && tipo == 4) {
-            for (i in 0 until 22) {
-                val t = (fase * 1.6f + azar(i, 5f)) % 1f
-                val x = cx + (azar(i, 6f) - 0.5f) * r * (1f + 2f * t)
-                val y = cuello + (cima - cuello) * t * t
-                val d = w * 0.016f
-                rotate(fase * 200f + i * 40f, Offset(x, y)) {
-                    drawRect(Color.White.copy(alpha = 0.85f), Offset(x - d / 2, y - d / 2), Size(d, d))
-                }
-            }
-        } else if (cayendo && queda > 0.002f) {
+        if (cayendo && queda > 0.002f) {
             val caida = cima - cuello
-            // Hilo continuo de arena con un halo suave
-            drawLine(arena.copy(alpha = 0.22f), Offset(cx, cuello - 4f), Offset(cx, cima), strokeWidth = w * 0.03f, cap = StrokeCap.Round)
-            drawLine(arena.copy(alpha = 0.85f), Offset(cx, cuello - 4f), Offset(cx, cima), strokeWidth = w * 0.009f, cap = StrokeCap.Round)
-            // Granos finos que caen despacio y aceleran poco a poco
-            for (i in 0 until 90) {
-                val t = (fase * 0.9f + azar(i, 5f)) % 1f
-                val x = cx + (azar(i, 6f) - 0.5f) * r * (0.5f + 1.3f * t)
-                drawCircle(arena.copy(alpha = 0.55f + 0.45f * azar(i, 16f)), radius = w * (0.003f + 0.004f * azar(i, 7f)), center = Offset(x, cuello + caida * (0.3f * t + 0.7f * t * t)))
+            // Gotas separadas: aceleran y se estiran al caer
+            val gota = Path()
+            val cuantas = if (tipo == 1) 4 else 7
+            val base = w * (if (tipo == 1) 0.032f else 0.02f)
+            val color = if (tipo == 4) Color.White else arena
+            for (i in 0 until cuantas) {
+                val t = (fase * 0.9f + i.toFloat() / cuantas) % 1f
+                val rg = base * (0.7f + 0.4f * azar(i, 7f))
+                val x = cx + (azar(i, 6f) - 0.5f) * r * 0.9f
+                val y = cuello + caida * t * t
+                val punta = y - rg * (1.8f + 1.8f * t)
+                gota.reset()
+                gota.moveTo(x, punta)
+                gota.cubicTo(x + rg * 0.3f, punta + rg, x + rg, y - rg * 0.8f, x + rg, y)
+                gota.cubicTo(x + rg, y + rg * 1.33f, x - rg, y + rg * 1.33f, x - rg, y)
+                gota.cubicTo(x - rg, y - rg * 0.8f, x - rg * 0.3f, punta + rg, x, punta)
+                gota.close()
+                drawPath(gota, color.copy(alpha = 0.92f))
+                drawCircle(Color.White.copy(alpha = 0.65f), radius = rg * 0.28f, center = Offset(x - rg * 0.35f, y))
             }
-            // Granos que resbalan por las laderas del montón
-            for (i in 0 until if (liquido) 0 else 30) {
-                val t = (fase * 0.6f + azar(i, 8f)) % 1f
-                val lado = if (azar(i, 9f) > 0.5f) 1f else -1f
-                val x = cx + lado * radio * (0.3f + 0.4f * azar(i, 10f)) * t
-                val y = cima + pico * t * t - sin(t * PI.toFloat()) * h * 0.012f * azar(i, 17f)
-                drawCircle(arena.copy(alpha = 1f - t * t), radius = w * 0.0055f, center = Offset(x, y))
+            if (tipo != 1 && tipo != 4) {
+                // Granos que resbalan por las laderas del montón
+                for (i in 0 until if (liquido) 0 else 30) {
+                    val t = (fase * 0.6f + azar(i, 8f)) % 1f
+                    val lado = if (azar(i, 9f) > 0.5f) 1f else -1f
+                    val x = cx + lado * radio * (0.3f + 0.4f * azar(i, 10f)) * t
+                    val y = cima + pico * t * t - sin(t * PI.toFloat()) * h * 0.012f * azar(i, 17f)
+                    drawCircle(arena.copy(alpha = 1f - t * t), radius = w * 0.0055f, center = Offset(x, y))
+                }
             }
         }
     }
@@ -947,7 +942,13 @@ private fun Disco(portada: Any?, titulo: String, a: Ajustes, t: Float, sonando: 
     val brazo by animateFloatAsState(if (sonando) 24f else 0f, tween(900))
     @Composable
     fun Imagen(modifier: Modifier) {
-        AsyncImage(model = portada, contentDescription = titulo, modifier = modifier, contentScale = ContentScale.Crop)
+        val contexto = coil3.compose.LocalPlatformContext.current
+        // Decodifica la portada a su tamaño original, sin reducirla
+        val peticion = remember(portada) {
+            coil3.request.ImageRequest.Builder(contexto).data(portada).size(coil3.size.Size.ORIGINAL).build()
+        }
+        AsyncImage(model = peticion, contentDescription = titulo, modifier = modifier,
+            contentScale = ContentScale.Crop, filterQuality = FilterQuality.High)
     }
     val tono = Estetica.colorPortada
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1129,13 +1130,18 @@ internal fun KaraokeTarjeta(onAbrir: () -> Unit, viewModel: LyricsViewModel = ko
     if (!Estetica.ajustes.karaoke) return
     val estado by viewModel.uiState.collectAsState()
     val reloj by viewModel.clock.collectAsState()
-    if (!estado.isSynced || estado.isLoading) return
+    if (estado.isLoading || !estado.isSynced) {
+        val aviso = if (estado.isLoading) "Cargando letra…" else "Sin letra sincronizada"
+        Text(aviso, style = TextStyle(color = MillenniumTheme.colors.text.copy(alpha = 0.45f), fontSize = 14.sp))
+        return
+    }
     val linea = estado.lines.getOrNull(estado.focusIndex) as? LyricsViewLine.Vocal 
     var ahora by remember { mutableLongStateOf(0L) }
     LaunchedEffect(reloj) {
         ahora = reloj.nowMs()
         while (reloj.playing) {
             withFrameNanos { ahora = reloj.nowMs() }
+            kotlinx.coroutines.delay(30)
         }
     }
     if (linea == null) {
