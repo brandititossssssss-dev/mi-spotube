@@ -10,6 +10,8 @@ PKG = "kotlin/org/spotube/spotube/modules/shell"
 ESTETICA = r'''
 package org.spotube.spotube.modules.shell
 
+import androidx.compose.runtime.collectAsState
+
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -154,6 +156,9 @@ internal object Estetica {
     var ajustes by mutableStateOf(Ajustes())
         private set
     var transcurrido by mutableLongStateOf(0L)
+    var canciones by mutableIntStateOf(0)
+    var temas by mutableStateOf(emptyMap<String, Long>())
+    private val claveTemas = androidx.datastore.preferences.core.stringPreferencesKey("estetica_temas")
         private set
     var vueltas by mutableIntStateOf(0)
         private set
@@ -196,8 +201,24 @@ internal object Estetica {
             artistas = datos[claveArtistas].orEmpty().lines().filter { "\t" in it }
                 .associate { it.substringBefore("\t") to (it.substringAfter("\t").toLongOrNull() ?: 0L) }
             perfiles = PERFILES.indices.mapNotNull { i -> datos[clavePerfil(i)]?.let { i to it } }.toMap()
+            temas = datos[claveTemas].orEmpty().lines().filter { "\t" in it }
+                .associate { it.substringBeforeLast("\t") to (it.substringAfterLast("\t").toLongOrNull() ?: 0L) }
             var marca = TimeSource.Monotonic.markNow()
             var sinGuardar = 0
+            launch {
+                var anterior: Any? = null
+                sonandoAhora.entry.collect { e ->
+                    val actual: Any? = when (e) {
+                        is QueueEntry.StreamingTrack -> e.track
+                        null -> null
+                        else -> e
+                    }
+                    if (actual != null) {
+                        if (anterior != null && anterior != actual) canciones++
+                        anterior = actual
+                    }
+                }
+            }
             while (true) {
                 delay(1000)
                 val paso = marca.elapsedNow().inWholeMilliseconds
@@ -210,6 +231,10 @@ internal object Estetica {
                     else -> null
                 }
                 if (artista != null) artistas = artistas + (artista to ((artistas[artista] ?: 0L) + paso))
+                (sonandoAhora.entry.value as? QueueEntry.StreamingTrack)?.track?.let { t ->
+                    val clave = (t.title + " · " + t.artists.firstOrNull()?.name.orEmpty()).replace('\n', ' ').replace('\t', ' ')
+                    temas = temas + (clave to ((temas[clave] ?: 0L) + paso))
+                }
                 if (transcurrido + paso >= totalMs) {
                     transcurrido = 0L
                     vueltas++
@@ -222,6 +247,8 @@ internal object Estetica {
                     database.settingsDataStore.edit {
                         it[claveTiempo] = transcurrido
                         it[claveTotal] = escuchado
+                        it[claveTemas] = temas.entries.sortedByDescending { e -> e.value }.take(200)
+                            .joinToString("\n") { e -> "${e.key}\t${e.value}" }
                         it[claveArtistas] = artistas.entries.sortedByDescending { e -> e.value }.take(100)
                             .joinToString("\n") { e -> "${e.key}\t${e.value}" }
                     }
@@ -531,9 +558,12 @@ private fun DrawScope.dibujarReloj(p: Float, fase: Float, cayendo: Boolean, tono
 
 @Composable
 internal fun RelojDeArena(sonando: Boolean, modifier: Modifier = Modifier) {
-    var visto by remember { mutableIntStateOf(Estetica.vueltas) }
+    var visto by remember { mutableIntStateOf(Estetica.canciones) }
     val angulo = remember { Animatable(0f) }
-    val vueltas = Estetica.vueltas
+    val vueltas = Estetica.canciones
+    val actual: NowPlayingDisplay = koinInject()
+    val posicion by actual.position.collectAsState()
+    val duracion by actual.duration.collectAsState()
     val velocidad = Estetica.ajustes.velocidad
     LaunchedEffect(vueltas) {
         if (vueltas != visto) {
@@ -560,7 +590,7 @@ internal fun RelojDeArena(sonando: Boolean, modifier: Modifier = Modifier) {
             radius = size.height * 0.62f
         )
         val girando = vueltas != visto
-        val p = if (girando) 1f else (Estetica.transcurrido.toFloat() / Estetica.totalMs).coerceIn(0f, 1f)
+        val p = if (girando) 1f else (posicion.inWholeMilliseconds.toFloat() / duracion.inWholeMilliseconds.coerceAtLeast(1L)).coerceIn(0f, 1f)
         rotate(angulo.value) {
             dibujarReloj(p, fase, sonando && !girando, tono, arena, borde, tipo)
         }
@@ -601,6 +631,16 @@ private fun SiNo(titulo: String, valor: Boolean, cambiar: (Boolean) -> Unit) {
 }
 
 @Composable
+internal fun EsteticaGlobal(
+    player: AudioPlayerInterface = koinInject(),
+    database: Database = koinInject(),
+    nowPlaying: NowPlayingDisplay = koinInject()
+) {
+    LaunchedEffect(Unit) { Estetica.iniciar(database, player, nowPlaying) }
+    Visitante()
+}
+
+@Composable
 internal fun PanelEstetico(
     sonando: Boolean,
     player: AudioPlayerInterface = koinInject(),
@@ -608,7 +648,6 @@ internal fun PanelEstetico(
     nowPlaying: NowPlayingDisplay = koinInject()
 ) {
     LaunchedEffect(Unit) { Estetica.iniciar(database, player, nowPlaying) }
-    Visitante()
     val a = Estetica.ajustes
     var abierto by remember { mutableStateOf(false) }
     Column(
@@ -728,6 +767,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -1125,6 +1165,8 @@ internal fun LetraBajoPortada() {
     }
 }
 
+private var lucesActivas by mutableStateOf(true)
+
 @Composable
 internal fun KaraokeTarjeta(onAbrir: () -> Unit, viewModel: LyricsViewModel = koinViewModel()) {
     if (!Estetica.ajustes.karaoke) return
@@ -1152,7 +1194,17 @@ internal fun KaraokeTarjeta(onAbrir: () -> Unit, viewModel: LyricsViewModel = ko
     val avance = ((ahora - linea.start).toFloat() / (linea.end - linea.start).coerceAtLeast(1L)).coerceIn(0f, 1f)
     val base = MillenniumTheme.colors.text
     val brillo = lerp(Estetica.colorPortada, base, 0.35f)
-    Column(Modifier.fillMaxWidth().clickable(onClick = onAbrir), horizontalAlignment = Alignment.CenterHorizontally) {
+    val luz by tiempoAnimado(lucesActivas && reloj.playing && !Estetica.ajustes.ahorro)
+    val colores = Estetica.paleta.ifEmpty { listOf(Estetica.colorPortada) }
+    val focos = Modifier.drawBehind {
+        if (lucesActivas) for (i in 0 until 5) {
+            val c = lerp(colores[i % colores.size], Color.hsv((i * 72f + luz * 25f) % 360f, 0.8f, 1f), 0.45f)
+            val centro = Offset(size.width * (0.5f + 0.45f * kotlin.math.sin(luz * (0.7f + i * 0.17f) + i * 2f)), size.height * 0.5f)
+            val radio = size.height * (0.9f + 0.25f * kotlin.math.sin(luz * 3f + i))
+            drawCircle(Brush.radialGradient(listOf(c.copy(alpha = 0.4f), Color.Transparent), center = centro, radius = radio), radius = radio, center = centro)
+        }
+    }
+    Column(Modifier.fillMaxWidth().then(focos).clickable(onClick = onAbrir), horizontalAlignment = Alignment.CenterHorizontally) {
     Text(
         linea.text,
         modifier = Modifier.fillMaxWidth(),
@@ -1163,6 +1215,7 @@ internal fun KaraokeTarjeta(onAbrir: () -> Unit, viewModel: LyricsViewModel = ko
         )
     )
     if (proxima != null) Text(proxima.text, style = TextStyle(color = base.copy(alpha = 0.45f), fontSize = 14.sp, textAlign = TextAlign.Center))
+    Chip("Luces", lucesActivas) { lucesActivas = !lucesActivas }
     }
 }
 
@@ -1570,3 +1623,85 @@ poner(primera, "Quiero café, hazme café.")
 poner(segunda, "")
 
 print("Cambios aplicados")
+
+# Personaje visible en toda la app
+cambiar(SRC / "commonMain" / PKG / "AppShell.kt", "        content()\n\n        UnstyledBottomSheet(",
+        "        content()\n        EsteticaGlobal()\n\n        UnstyledBottomSheet(")
+
+# La barra ya no se queda estática si un arrastre se cancela
+cambiar(player, "    LaunchedEffect(playerUiState.progress, isSeeking) {\n",
+        "    LaunchedEffect(isSeeking, seekProgress) {\n        if (isSeeking) {\n            kotlinx.coroutines.delay(3000)\n            isSeeking = false\n        }\n    }\n\n    LaunchedEffect(playerUiState.progress, isSeeking) {\n")
+
+# Bienvenida: leer lo guardado antes de elegir la primera pantalla
+repo = SRC / "commonMain/kotlin/org/spotube/spotube/modules/welcome/WelcomeRepository.kt"
+cambiar(repo, "else !database.isExistingInstall)",
+        "else !(kotlinx.coroutines.runBlocking { database.settingsDataStore.data.map { it[ONBOARDING_COMPLETED_KEY] }.first() } ?: database.isExistingInstall))")
+cambiar(repo, "import kotlinx.coroutines.flow.map\n", "import kotlinx.coroutines.flow.map\nimport kotlinx.coroutines.flow.first\n")
+
+# Estadísticas en Inicio, en lugar del corazón
+STATS = r"""
+@Composable
+internal fun BotonEstadisticas() {
+    var abierto by remember { mutableStateOf(false) }
+    val tinta = MillenniumTheme.colors.text
+    MillenniumIconButton(onClick = { abierto = true }, style = MillenniumIconButtonStyle.Quiet) {
+        Canvas(Modifier.size(22.dp)) {
+            listOf(0.5f, 1f, 0.7f).forEachIndexed { i, h ->
+                drawRoundRect(tinta, Offset(size.width * (0.08f + i * 0.34f), size.height * (1f - h)),
+                    Size(size.width * 0.18f, size.height * h), CornerRadius(6f))
+            }
+        }
+    }
+    if (!abierto) return
+    Dialog(onDismissRequest = { abierto = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.fillMaxWidth(0.92f).fillMaxHeight(0.85f).clip(RoundedCornerShape(28.dp))
+                .background(Brush.verticalGradient(listOf(Color(0xFF1B2A55), Color(0xFF0C0C12))))
+                .verticalScroll(rememberScrollState()).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val min = Estetica.escuchado / 60_000L
+            Text("Tus estadísticas", style = TextStyle(color = Color.White, fontSize = 26.sp))
+            Text("${min / 60} h ${min % 60} min escuchados", style = TextStyle(color = Color(0xFF7FD4FF), fontSize = 18.sp))
+            Lista("Artistas más escuchados", Estetica.artistas, Color(0xFF8A5CFF))
+            Lista("Canciones más escuchadas", Estetica.temas, Color(0xFF1E9BE0))
+            Text("Cerrar", style = TextStyle(color = Color.White, fontSize = 16.sp),
+                modifier = Modifier.clickable { abierto = false }.padding(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun Lista(titulo: String, datos: Map<String, Long>, color: Color) {
+    Text(titulo, style = TextStyle(color = Color.White, fontSize = 18.sp))
+    val top = datos.entries.sortedByDescending { it.value }.take(10)
+    if (top.isEmpty()) Text("Aún no hay datos", style = TextStyle(color = Color.White.copy(alpha = 0.6f), fontSize = 14.sp))
+    val mayor = (top.firstOrNull()?.value ?: 1L).coerceAtLeast(1L)
+    top.forEachIndexed { i, e ->
+        Column {
+            Text("${i + 1}. ${e.key}  ·  ${e.value / 60_000L} min", style = TextStyle(color = Color.White, fontSize = 14.sp), maxLines = 2)
+            Box(Modifier.fillMaxWidth((e.value.toFloat() / mayor).coerceIn(0.03f, 1f)).height(6.dp).clip(RoundedCornerShape(3.dp)).background(color))
+        }
+    }
+}
+"""
+base = (SRC / "commonMain" / PKG / "EsteticaReloj.kt").read_text(encoding="utf-8")
+imports = {l for l in base.splitlines() if l.startswith("import ")}
+imports |= {"import " + n for n in (
+    "androidx.compose.foundation.Canvas", "androidx.compose.foundation.background", "androidx.compose.foundation.clickable",
+    "androidx.compose.foundation.rememberScrollState", "androidx.compose.foundation.verticalScroll",
+    "androidx.compose.foundation.layout.Arrangement", "androidx.compose.foundation.layout.Box",
+    "androidx.compose.foundation.layout.Column", "androidx.compose.foundation.layout.fillMaxHeight",
+    "androidx.compose.foundation.layout.fillMaxWidth", "androidx.compose.foundation.layout.height",
+    "androidx.compose.foundation.layout.padding", "androidx.compose.foundation.layout.size",
+    "androidx.compose.foundation.shape.RoundedCornerShape", "androidx.compose.ui.draw.clip",
+    "androidx.compose.ui.text.TextStyle", "androidx.compose.ui.unit.sp", "androidx.compose.ui.window.Dialog", "androidx.compose.ui.window.DialogProperties",
+    "androidx.compose.ui.geometry.CornerRadius", "androidx.compose.ui.geometry.Offset", "androidx.compose.ui.geometry.Size",
+    "org.spotube.millennium.composables.MillenniumIconButton",
+    "org.spotube.millennium.composables.MillenniumIconButtonStyle")}
+escribir(SRC / "commonMain" / PKG / "EsteticaStats.kt",
+         "package org.spotube.spotube.modules.shell\n\n" + "\n".join(sorted(imports)) + "\n" + STATS)
+
+inicio = SRC / "commonMain/kotlin/org/spotube/spotube/modules/home/HomeScreen.kt"
+entre(inicio, "                    val supportLabel = stringResource(", "                }\n            })",
+      "                    org.spotube.spotube.modules.shell.BotonEstadisticas()\n")
