@@ -164,6 +164,17 @@ internal object Estetica {
     var fichas by mutableStateOf(emptyMap<String, Pair<String, String>>())
     private val claveIds = androidx.datastore.preferences.core.stringPreferencesKey("estetica_ids")
     private val claveFichas = androidx.datastore.preferences.core.stringPreferencesKey("estetica_fichas")
+    var descargadas by mutableStateOf(emptyMap<String, String>())
+    private val claveDescargas = androidx.datastore.preferences.core.stringPreferencesKey("estetica_descargas")
+
+    fun marcarDescargada(id: String, lugar: String) {
+        scope.launch {
+            descargadas = descargadas + (id to lugar)
+            db?.settingsDataStore?.edit {
+                it[claveDescargas] = descargadas.entries.joinToString("\n") { e -> "${e.key}\t${e.value}" }
+            }
+        }
+    }
 
     fun guardarFicha(nombre: String, genero: String, foto: String) {
         fichas = fichas + (nombre to (genero to foto))
@@ -220,6 +231,8 @@ internal object Estetica {
                 .associate { it[0] to it[1] }
             fichas = datos[claveFichas].orEmpty().lines().map { it.split("\t") }.filter { it.size == 3 }
                 .associate { it[0] to (it[1] to it[2]) }
+            descargadas = datos[claveDescargas].orEmpty().lines().map { it.split("\t") }.filter { it.size == 2 }
+                .associate { it[0] to it[1] } + descargadas
             var marca = TimeSource.Monotonic.markNow()
             var sinGuardar = 0
             launch {
@@ -266,9 +279,9 @@ internal object Estetica {
                         it[claveTiempo] = transcurrido
                         it[claveTotal] = escuchado
                         it[claveIds] = ids.entries.joinToString("\n") { e -> "${e.key}\t${e.value}" }
-                        it[claveTemas] = temas.entries.sortedByDescending { e -> e.value }.take(200)
+                        it[claveTemas] = temas.entries.sortedByDescending { e -> e.value }
                             .joinToString("\n") { e -> "${e.key}\t${e.value}" }
-                        it[claveArtistas] = artistas.entries.sortedByDescending { e -> e.value }.take(100)
+                        it[claveArtistas] = artistas.entries.sortedByDescending { e -> e.value }
                             .joinToString("\n") { e -> "${e.key}\t${e.value}" }
                     }
                 }
@@ -657,6 +670,7 @@ internal fun EsteticaGlobal(
 ) {
     LaunchedEffect(Unit) { Estetica.iniciar(database, player, nowPlaying) }
     Visitante()
+    AvisoDescargas()
 }
 
 @Composable
@@ -682,7 +696,7 @@ internal fun PanelEstetico(
             ) {
                 if (a.reloj) {
                     val quedan = ((Estetica.totalMs - Estetica.transcurrido) / 60_000L).coerceAtLeast(0L)
-                    Text("Quedan ${quedan / 60} h ${quedan % 60} min")
+                    Text("Temporizador: ${quedan / 60} h ${quedan % 60} min")
                 }
                 Chip(if (abierto) "Cerrar" else "Personalizar", abierto) { abierto = !abierto }
             }
@@ -1665,7 +1679,7 @@ private fun letra(tam: Int, alfa: Float = 1f, peso: FontWeight = FontWeight.Norm
     TextStyle(color = Color.White.copy(alpha = alfa), fontSize = tam.sp, fontWeight = peso)
 
 @Composable
-internal fun BotonEstadisticas(repo: ArtistRepository = koinInject()) {
+internal fun BotonEstadisticas(repo: ArtistRepository = koinInject(), red: HttpClientFactory = koinInject()) {
     var abierto by remember { mutableStateOf(false) }
     val tinta = MillenniumTheme.colors.text
     MillenniumIconButton(onClick = { abierto = true }, style = MillenniumIconButtonStyle.Quiet) {
@@ -1681,99 +1695,123 @@ internal fun BotonEstadisticas(repo: ArtistRepository = koinInject()) {
     }
     if (!abierto) return
     var pestana by remember { mutableStateOf(0) }
-    val top = Estetica.artistas.entries.sortedByDescending { it.value }.take(40)
-    // Busca género y foto de cada artista una sola vez
-    LaunchedEffect(Estetica.ids.size) {
-        for (e in top) {
-            if (e.key in Estetica.fichas) continue
-            val id = Estetica.ids[e.key] ?: continue
-            val artista = runCatching { repo.artistOverview(id) }.getOrNull()?.artist ?: continue
-            Estetica.guardarFicha(e.key, artista.genres.firstOrNull().orEmpty(), artista.thumbnails.maxByOrNull { it.width }?.url.orEmpty())
+    val probados = remember { mutableSetOf<String>() }
+    val todos = Estetica.artistas.entries.sortedByDescending { it.value }.map { it.key to it.value }
+    // Completa foto y género de cada artista (plugin y, si falta el género, iTunes)
+    LaunchedEffect(Estetica.artistas.size, Estetica.ids.size) {
+        for ((nombre, _) in todos) {
+            var (genero, foto) = Estetica.fichas[nombre] ?: ("" to "")
+            if ((genero.isNotEmpty() && foto.isNotEmpty()) || nombre in probados) continue
+            val id = Estetica.ids[nombre]
+            if (id != null) {
+                val datos = runCatching { repo.artistOverview(id) }.getOrNull()?.artist
+                if (genero.isEmpty()) genero = datos?.genres?.firstOrNull().orEmpty()
+                if (foto.isEmpty()) foto = datos?.thumbnails?.maxByOrNull { it.width }?.url.orEmpty()
+            }
+            var consulto = false
+            if (genero.isEmpty()) {
+                consulto = true
+                genero = runCatching {
+                    val json = red.default.get("https://itunes.apple.com/search") {
+                        parameter("term", nombre); parameter("entity", "musicArtist"); parameter("limit", 1)
+                    }.bodyAsText()
+                    Regex("\"primaryGenreName\":\\s*\"([^\"]+)\"").find(json)?.groupValues?.get(1)
+                }.getOrNull().orEmpty()
+            }
+            probados.add(nombre)
+            if (genero.isNotEmpty() || foto.isNotEmpty()) Estetica.guardarFicha(nombre, genero, foto)
+            if (consulto) kotlinx.coroutines.delay(3000) // iTunes limita las consultas seguidas
         }
     }
+    val total = todos.sumOf { it.second }.coerceAtLeast(1L)
+    val temas = Estetica.temas.entries.sortedByDescending { it.value }.map { it.key to it.value }
     Dialog(onDismissRequest = { abierto = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
-            Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.9f).clip(RoundedCornerShape(28.dp))
+            Modifier.fillMaxWidth(0.95f).fillMaxHeight(0.92f).clip(RoundedCornerShape(30.dp))
                 .background(Brush.verticalGradient(listOf(Color(0xFF241B55), Color(0xFF0B0B11))))
-                .verticalScroll(rememberScrollState()).padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text("Tus estadísticas", style = letra(26, peso = FontWeight.Bold))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Dato("${Estetica.escuchado / 60_000L}", "minutos")
-                Dato("${Estetica.artistas.size}", "artistas")
-                Dato("${Estetica.temas.size}", "canciones")
+            Text("Tus estadísticas", style = letra(27, peso = FontWeight.Bold))
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                    .background(Brush.linearGradient(listOf(TONOS[0], TONOS[2]))).padding(18.dp)
+            ) {
+                val min = Estetica.escuchado / 60_000L
+                Text("$min", style = letra(44, peso = FontWeight.Bold))
+                Text("minutos escuchados (${min / 60} h ${min % 60} min)", style = letra(14))
+                Text("${todos.size} artistas · ${temas.size} canciones", style = letra(13, 0.8f))
+                todos.firstOrNull()?.let { Text("Artista favorito: ${it.first}", style = letra(13)) }
+                temas.firstOrNull()?.let { Text("Canción favorita: ${it.first}", style = letra(13), maxLines = 2) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Chip("Por género", pestana == 0) { pestana = 0 }
+                Chip("General", pestana == 0) { pestana = 0 }
                 Chip("Individual", pestana == 1) { pestana = 1 }
                 Chip("Cerrar") { abierto = false }
             }
-            if (top.isEmpty()) Text("Pon música y aquí aparecerá", style = letra(14, 0.6f))
+            if (todos.isEmpty()) Text("Pon música y aquí aparecerá", style = letra(14, 0.6f))
             if (pestana == 0) {
-                val grupos = top.groupBy { Estetica.fichas[it.key]?.first.orEmpty().ifBlank { "Sin género" } }
-                    .entries.sortedByDescending { g -> g.value.sumOf { it.value } }
-                val total = top.sumOf { it.value }.coerceAtLeast(1L)
-                grupos.forEachIndexed { i, g ->
-                    val tiempo = g.value.sumOf { it.value }
+                todos.groupBy { Estetica.fichas[it.first]?.first.orEmpty().ifBlank { "Sin género" } }
+                    .entries.sortedByDescending { g -> g.value.sumOf { it.second } }
+                    .forEachIndexed { i, g ->
+                        val tiempo = g.value.sumOf { it.second }
+                        Barra(g.key, "${tiempo / 60_000L} min · ${tiempo * 100 / total}%", TONOS[i % TONOS.size],
+                            tiempo.toFloat() / total, g.value)
+                    }
+            } else {
+                Barra("Artistas", "${todos.size}", TONOS[1], 1f, todos)
+                Text("Canciones", style = letra(20, peso = FontWeight.Bold))
+                var cuantas by remember { mutableStateOf(10) }
+                val mayor = (temas.firstOrNull()?.second ?: 1L).coerceAtLeast(1L)
+                temas.take(cuantas).forEachIndexed { i, t ->
                     val tono = TONOS[i % TONOS.size]
-                    Column(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp))
-                            .background(Brush.linearGradient(listOf(tono, tono.copy(alpha = 0.25f))))
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("#${i + 1}  ${g.key.replaceFirstChar { it.uppercase() }}", style = letra(21, peso = FontWeight.Bold))
-                        Text("${tiempo / 60_000L} min · ${tiempo * 100 / total}%", style = letra(13, 0.85f))
-                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            g.value.take(5).forEach { e ->
-                                Column(Modifier.width(76.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Foto(e.key, 72)
-                                    Text(e.key, style = letra(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(tono.copy(alpha = 0.18f)).padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("#${i + 1}  ${t.first}", style = letra(14), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Box(Modifier.fillMaxWidth((t.second.toFloat() / mayor).coerceIn(0.03f, 1f)).height(7.dp)
+                            .clip(RoundedCornerShape(4.dp)).background(tono))
+                        Text("${t.second / 60_000L} min", style = letra(12, 0.7f))
                     }
                 }
-            } else {
-                Text("Artistas", style = letra(19, peso = FontWeight.Bold))
-                top.take(10).forEachIndexed { i, e -> Puesto(i, e.key, e.value) { Foto(e.key, 46) } }
-                Text("Canciones", style = letra(19, peso = FontWeight.Bold))
-                Estetica.temas.entries.sortedByDescending { it.value }.take(10)
-                    .forEachIndexed { i, e -> Puesto(i, e.key, e.value) {} }
+                if (temas.size > cuantas) Chip("Más") { cuantas += 10 }
             }
         }
     }
 }
 
+/** Banda de color con sus artistas deslizables; "Más" carga los siguientes. */
 @Composable
-private fun Dato(valor: String, nombre: String) {
-    Column(Modifier.clip(RoundedCornerShape(16.dp)).background(Color.White.copy(alpha = 0.1f)).padding(12.dp)) {
-        Text(valor, style = letra(20, peso = FontWeight.Bold))
-        Text(nombre, style = letra(12, 0.7f))
+private fun Barra(titulo: String, dato: String, tono: Color, parte: Float, lista: List<Pair<String, Long>>) {
+    var cuantos by remember(titulo) { mutableStateOf(6) }
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(tono.copy(alpha = 0.35f))) {
+        Column(Modifier.fillMaxWidth().background(tono).padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(titulo, style = letra(20, peso = FontWeight.Bold))
+            Text(dato, style = letra(13, 0.9f))
+            Box(Modifier.fillMaxWidth(parte.coerceIn(0.03f, 1f)).height(5.dp).clip(RoundedCornerShape(3.dp)).background(Color.White))
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            lista.take(cuantos).forEachIndexed { i, a ->
+                Column(Modifier.width(84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Foto(a.first, 76)
+                    Text("#${i + 1}", style = letra(15, peso = FontWeight.Bold))
+                    Text(a.first, style = letra(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${a.second / 60_000L} min", style = letra(12, 0.75f))
+                }
+            }
+            if (lista.size > cuantos) Chip("Más") { cuantos += 10 }
+        }
     }
 }
 
 @Composable
 private fun Foto(nombre: String, lado: Int) {
     Box(Modifier.size(lado.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
-        Text(nombre.take(1).uppercase(), style = letra(18, peso = FontWeight.Bold))
+        Text(nombre.take(1).uppercase(), style = letra(20, peso = FontWeight.Bold))
         val url = Estetica.fichas[nombre]?.second.orEmpty()
         if (url.isNotEmpty()) AsyncImage(model = url, contentDescription = nombre, contentScale = ContentScale.Crop,
             modifier = Modifier.size(lado.dp))
-    }
-}
-
-@Composable
-private fun Puesto(i: Int, nombre: String, tiempo: Long, imagen: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color.White.copy(alpha = 0.07f)).padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("${i + 1}", style = letra(18, peso = FontWeight.Bold).copy(color = TONOS[i % TONOS.size]))
-        imagen()
-        Column {
-            Text(nombre, style = letra(14), maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text("${tiempo / 60_000L} min", style = letra(12, 0.6f))
-        }
     }
 }
 """
@@ -1791,6 +1829,8 @@ imports |= {"import " + n for n in (
     "androidx.compose.ui.geometry.CornerRadius", "androidx.compose.ui.geometry.Offset", "androidx.compose.ui.geometry.Size",
     "org.spotube.millennium.composables.MillenniumIconButton",
     "org.spotube.millennium.composables.MillenniumIconButtonStyle",
+    "org.spotube.spotube.core.network.HttpClientFactory", "io.ktor.client.request.get",
+    "io.ktor.client.request.parameter", "io.ktor.client.statement.bodyAsText",
     "coil3.compose.AsyncImage", "org.spotube.spotube.modules.artist.ArtistRepository",
     "androidx.compose.foundation.horizontalScroll", "androidx.compose.foundation.layout.Row",
     "androidx.compose.foundation.layout.width", "androidx.compose.foundation.shape.CircleShape",
@@ -1809,3 +1849,247 @@ ajustes = SRC / "commonMain/kotlin/org/spotube/spotube/modules/settings"
 entre(ajustes / "SettingsScreen.kt", "                supportSection(\n", "                updatesSection(\n", "")
 cambiar(ajustes / "SettingsSidebarLayout.kt", "filter { it != SettingsTab.Desktop || isDesktopPlatform }",
         "filter { it != SettingsTab.Support && (it != SettingsTab.Desktop || isDesktopPlatform) }")
+
+# Carga más rápida: preparar antes las siguientes canciones
+pre = SRC / "commonMain/kotlin/org/spotube/spotube/core/audioplayer/TrackPreloader.kt"
+cambiar(pre, "DEFAULT_DEBOUNCE: Duration = 400.milliseconds", "DEFAULT_DEBOUNCE: Duration = 100.milliseconds")
+cambiar(pre, "DEFAULT_LOOKAHEAD_COUNT: Int = 2", "DEFAULT_LOOKAHEAD_COUNT: Int = 3")
+
+# Descargas masivas: menos a la vez, reintentos y menos redibujado
+dm = SRC / "commonMain/kotlin/org/spotube/spotube/modules/downloads/DownloadManager.kt"
+cambiar(dm, "MAX_CONCURRENT_DOWNLOADS = 4", "MAX_CONCURRENT_DOWNLOADS = 2")
+cambiar(dm, "    private val activeJobs = mutableMapOf<String, Job>()\n",
+        "    private val activeJobs = mutableMapOf<String, Job>()\n    private val intentos = mutableMapOf<String, Int>()\n")
+cambiar(dm, "        if (item.status !is DownloadStatus.Failed && item.status != DownloadStatus.Cancelled) return\n",
+        "        if (item.status !is DownloadStatus.Failed && item.status != DownloadStatus.Cancelled) return\n        intentos.remove(id)\n")
+cambiar(dm, "                track,\n                request = StreamRequest(",
+        "                track,\n                forceRefresh = (intentos[item.id] ?: 0) > 0,\n                request = StreamRequest(")
+cambiar(dm, """            val failureMessage = e.message ?: getString(Res.string.common_unknown_error)
+""", """            val failureMessage = e.message ?: getString(Res.string.common_unknown_error)
+            val intento = (intentos[item.id] ?: 0) + 1
+            if (intento <= 3) {
+                // Espera y vuelve a la cola con un enlace nuevo
+                intentos[item.id] = intento
+                kotlinx.coroutines.delay(3000L * intento)
+                downloadsMap.update { map ->
+                    map[item.id]?.let {
+                        map + (item.id to it.copy(status = DownloadStatus.Queued, progress = 0f,
+                            downloadedBytes = 0L, errorMessage = null))
+                    } ?: map
+                }
+                return
+            }
+""")
+# El avance se publica cada 256 KB y no en cada trozo
+cambiar(dm, "        fileSystem.sink(outputPath).buffer().use { sink ->\n            while (true) {",
+        "        var pendiente = 0L\n        fileSystem.sink(outputPath).buffer().use { sink ->\n            while (true) {")
+cambiar(dm, "                updateProgress(itemId, read.toLong(), totalSize)\n            }\n        }\n",
+        "                pendiente += read\n                if (pendiente >= 262_144L) {\n                    updateProgress(itemId, pendiente, totalSize)\n                    pendiente = 0L\n                }\n            }\n        }\n        if (pendiente > 0L) updateProgress(itemId, pendiente, totalSize)\n")
+
+# Cada canción se descarga una sola vez
+cambiar(dm, "        val timestamp = Clock.System.now().toEpochMilliseconds()\n",
+"""        val previos = downloadsMap.value.values.filter { it.track?.id == track.id }
+        if (previos.any { it.status == DownloadStatus.Queued || it.status == DownloadStatus.Downloading }) return
+        val lugar = org.spotube.spotube.modules.shell.Estetica.descargadas[track.id]
+        if (lugar != null && (lugar.startsWith("content:") || fileSystem.exists(lugar.toPath()))) return
+        downloadsMap.update { map -> map - previos.map { it.id }.toSet() }
+        val timestamp = Clock.System.now().toEpochMilliseconds()
+""")
+cambiar(dm, "            downloadsMap.update { map ->\n                map[item.id]?.let {\n                    map + (item.id to it.copy(status = DownloadStatus.Completed",
+"""            org.spotube.spotube.modules.shell.Estetica.marcarDescargada(track.id, savedLocation)
+            downloadsMap.update { map ->
+                map[item.id]?.let {
+                    map + (item.id to it.copy(status = DownloadStatus.Completed""")
+
+# Flecha verde en cada canción
+lista = SRC / "commonMain/kotlin/org/spotube/spotube/core/ui/component/TrackList.kt"
+cambiar(lista, "                TextWithShimmer(\n                    text = track.durationMs.toDurationString(),",
+        "                org.spotube.spotube.modules.shell.MarcaDescarga(track.id)\n\n                TextWithShimmer(\n                    text = track.durationMs.toDurationString(),")
+
+AVISO = r"""
+private fun blanco(tam: Int) = TextStyle(color = Color.White, fontSize = tam.sp)
+
+@Composable
+internal fun MarcaDescarga(id: String, gestor: DownloadManager = koinInject()) {
+    val lista by gestor.downloadsFlow.collectAsState()
+    val item = lista.lastOrNull { it.track?.id == id }
+    when {
+        item?.status == DownloadStatus.Downloading -> Text("${(item.progress * 100).toInt()}%", style = blanco(12).copy(color = Color(0xFF85B7EB)))
+        item?.status == DownloadStatus.Queued -> Text("En cola", style = blanco(11).copy(color = Color(0xFF9C98B5)))
+        item?.status == DownloadStatus.Completed || id in Estetica.descargadas -> Canvas(Modifier.size(18.dp)) {
+            val w = size.width
+            val h = size.height
+            listOf(
+                Offset(w * 0.5f, h * 0.1f) to Offset(w * 0.5f, h * 0.68f),
+                Offset(w * 0.24f, h * 0.44f) to Offset(w * 0.5f, h * 0.7f),
+                Offset(w * 0.76f, h * 0.44f) to Offset(w * 0.5f, h * 0.7f),
+                Offset(w * 0.2f, h * 0.92f) to Offset(w * 0.8f, h * 0.92f)
+            ).forEach { drawLine(Color(0xFF2ECC71), it.first, it.second, strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round) }
+        }
+    }
+}
+
+@Composable
+internal fun AvisoDescargas(gestor: DownloadManager = koinInject()) {
+    val lista by gestor.downloadsFlow.collectAsState()
+    var ver by remember { mutableStateOf(false) }
+    val activas = lista.filter { it.status == DownloadStatus.Queued || it.status == DownloadStatus.Downloading }
+    val fallos = lista.count { it.status is DownloadStatus.Failed }
+    val listas = lista.count { it.status == DownloadStatus.Completed }
+    if (activas.isNotEmpty()) {
+        val arriba = with(LocalDensity.current) { 150.dp.roundToPx() }
+        val actual = activas.firstOrNull { it.status == DownloadStatus.Downloading }
+        Popup(alignment = Alignment.BottomCenter, offset = IntOffset(0, -arriba)) {
+            Column(Modifier.fillMaxWidth(0.94f).clip(RoundedCornerShape(18.dp)).background(Color(0xFF185FA5))
+                .clickable { ver = true }.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("↓ Descargando ${listas + 1} de ${listas + activas.size}  ·  Ver", style = blanco(15))
+                actual?.let { Text("${it.title} · ${(it.progress * 100).toInt()}%", style = blanco(12), maxLines = 1) }
+                val parte = listas.toFloat() / (listas + activas.size)
+                Box(Modifier.fillMaxWidth(parte.coerceIn(0.02f, 1f)).height(5.dp).clip(RoundedCornerShape(3.dp)).background(Color.White))
+            }
+        }
+    }
+    if (!ver) return
+    Dialog(onDismissRequest = { ver = false }) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(0.8f).clip(RoundedCornerShape(24.dp)).background(Color(0xFF0F0D1A))
+            .padding(14.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Descargas · $listas listas · $fallos con error", style = blanco(17))
+            lista.sortedBy { it.status.sortOrder() }.forEach { d ->
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color(0xFF1B182B))
+                    .clickable { if (d.status is DownloadStatus.Failed) gestor.retry(d.id) }.padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(d.title, style = blanco(13), maxLines = 1, modifier = Modifier.weight(1f))
+                    if (d.status is DownloadStatus.Failed) Text("Reintentar", style = blanco(13).copy(color = Color(0xFFF0997B)))
+                    else d.track?.let { MarcaDescarga(it.id, gestor) }
+                }
+            }
+            Text("Cerrar", style = blanco(15), modifier = Modifier.clickable { ver = false }.padding(10.dp))
+        }
+    }
+}
+"""
+imports |= {"import " + n for n in (
+    "androidx.compose.ui.window.Popup", "androidx.compose.ui.unit.IntOffset", "androidx.compose.ui.platform.LocalDensity",
+    "androidx.compose.runtime.collectAsState", "org.koin.compose.koinInject",
+    "org.spotube.spotube.modules.downloads.DownloadManager", "org.spotube.spotube.modules.downloads.DownloadStatus",
+    "org.spotube.spotube.modules.downloads.sortOrder")}
+escribir(SRC / "commonMain" / PKG / "EsteticaDescargas.kt",
+         "package org.spotube.spotube.modules.shell\n\n" + "\n".join(sorted(imports)) + "\n" + AVISO)
+
+# Flecha verde también en la búsqueda
+busqueda = SRC / "commonMain/kotlin/org/spotube/spotube/modules/search/SearchScreen.kt"
+cambiar(busqueda, "        if (track.album != null) Text(\n            text = track.album!!.title,",
+        "        org.spotube.spotube.modules.shell.MarcaDescarga(track.id)\n\n        if (track.album != null) Text(\n            text = track.album!!.title,")
+
+# Descargas en segundo plano
+SERVICIO = """package org.spotube.spotube
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import org.koin.core.context.GlobalContext
+import org.spotube.spotube.modules.downloads.DownloadItem
+import org.spotube.spotube.modules.downloads.DownloadManager
+import org.spotube.spotube.modules.downloads.DownloadStatus
+
+private fun List<DownloadItem>.pendientes() =
+    count { it.status == DownloadStatus.Queued || it.status == DownloadStatus.Downloading }
+
+class DescargasService : Service() {
+    private val alcance = MainScope()
+    private var tarea: Job? = null
+    private var despierto: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val avisos = getSystemService(NotificationManager::class.java)
+        avisos.createNotificationChannel(NotificationChannel(CANAL, "Descargas", NotificationManager.IMPORTANCE_LOW))
+        if (Build.VERSION.SDK_INT >= 29) startForeground(ID, aviso("Preparando descargas"), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        else startForeground(ID, aviso("Preparando descargas"))
+        if (despierto == null) {
+            despierto = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "samsongsss:descargas")
+                .apply { acquire(6 * 60 * 60 * 1000L) }
+        }
+        if (tarea == null) {
+            val gestor = GlobalContext.get().get<DownloadManager>()
+            tarea = alcance.launch {
+                gestor.downloadsFlow
+                    .map { lista -> lista.pendientes() to lista.count { it.status == DownloadStatus.Completed } }
+                    .distinctUntilChanged()
+                    .collect { (faltan, listas) ->
+                        if (faltan == 0) {
+                            tarea?.cancel()
+                            tarea = null
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        } else {
+                            avisos.notify(ID, aviso("Descargando ${listas + 1} de ${listas + faltan}"))
+                        }
+                    }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun aviso(texto: String): Notification {
+        val abrir = packageManager.getLaunchIntentForPackage(packageName)
+        return Notification.Builder(this, CANAL)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("Samsongsss")
+            .setContentText(texto)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .setContentIntent(abrir?.let { PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE) })
+            .build()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        despierto?.let { if (it.isHeld) it.release() }
+        alcance.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val CANAL = "descargas"
+        private const val ID = 4711
+
+        fun vigilar(contexto: Context) {
+            val gestor = GlobalContext.get().get<DownloadManager>()
+            MainScope().launch {
+                gestor.downloadsFlow.map { it.pendientes() > 0 }.distinctUntilChanged().collect { hay ->
+                    if (hay) runCatching { contexto.startForegroundService(Intent(contexto, DescargasService::class.java)) }
+                }
+            }
+        }
+    }
+}
+"""
+android = SRC / "androidMain"
+escribir(android / "kotlin/org/spotube/spotube/DescargasService.kt", SERVICIO)
+cambiar(android / "kotlin/org/spotube/spotube/MyApplication.kt", "            androidContext(this@MyApplication)\n        }\n",
+        "            androidContext(this@MyApplication)\n        }\n        DescargasService.vigilar(this)\n")
+manifiesto = android / "AndroidManifest.xml"
+cambiar(manifiesto, '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+        '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />')
+cambiar(manifiesto, "    </application>",
+        '        <service\n            android:name=".DescargasService"\n            android:exported="false"\n            android:foregroundServiceType="dataSync" />\n    </application>')
