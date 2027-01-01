@@ -156,10 +156,10 @@ internal object Estetica {
     var ajustes by mutableStateOf(Ajustes())
         private set
     var transcurrido by mutableLongStateOf(0L)
+        private set
     var canciones by mutableIntStateOf(0)
     var temas by mutableStateOf(emptyMap<String, Long>())
     private val claveTemas = androidx.datastore.preferences.core.stringPreferencesKey("estetica_temas")
-        private set
     var vueltas by mutableIntStateOf(0)
         private set
     var colorPortada by mutableStateOf(COLORES[0])
