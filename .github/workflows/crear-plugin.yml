@@ -1,0 +1,36 @@
+name: Crear plugin
+on:
+  workflow_dispatch:
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: sonic-liberation/spotube-plugin-spotify
+          ref: main
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Agregar oyentes y ranking
+        run: |
+          cat > parche.py <<'PY'
+          import pathlib
+          def cambiar(nombre, viejo, nuevo):
+              f = next(pathlib.Path('.').rglob(nombre))
+              t = f.read_text()
+              i = t.rindex(viejo)
+              f.write_text(t[:i] + nuevo + t[i + len(viejo):])
+          cambiar('Models.kt', 'val monthlyListeners: Int? = null,', 'val monthlyListeners: Int? = null,\n    val worldRank: Int? = null,')
+          cambiar('RealMetadataArtistAPI.kt', 'biography = profile?.biography?.text,',
+                  'biography = "§${stats?.monthlyListeners ?: 0}|${stats?.worldRank ?: 0}§${profile?.biography?.text.orEmpty()}",')
+          PY
+          python3 parche.py
+      - run: |
+          chmod +x gradlew
+          ./gradlew :spotube_plugin_spotify:packageProductionPlugin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugin-samsongsss
+          path: spotube_plugin_spotify/build/distributions/*.smplug
