@@ -160,6 +160,19 @@ internal object Estetica {
     var canciones by mutableIntStateOf(0)
     var temas by mutableStateOf(emptyMap<String, Long>())
     private val claveTemas = androidx.datastore.preferences.core.stringPreferencesKey("estetica_temas")
+    var ids by mutableStateOf(emptyMap<String, String>())
+    var fichas by mutableStateOf(emptyMap<String, Pair<String, String>>())
+    private val claveIds = androidx.datastore.preferences.core.stringPreferencesKey("estetica_ids")
+    private val claveFichas = androidx.datastore.preferences.core.stringPreferencesKey("estetica_fichas")
+
+    fun guardarFicha(nombre: String, genero: String, foto: String) {
+        fichas = fichas + (nombre to (genero to foto))
+        scope.launch {
+            db?.settingsDataStore?.edit {
+                it[claveFichas] = fichas.entries.joinToString("\n") { e -> "${e.key}\t${e.value.first}\t${e.value.second}" }
+            }
+        }
+    }
     var vueltas by mutableIntStateOf(0)
         private set
     var colorPortada by mutableStateOf(COLORES[0])
@@ -203,6 +216,10 @@ internal object Estetica {
             perfiles = PERFILES.indices.mapNotNull { i -> datos[clavePerfil(i)]?.let { i to it } }.toMap()
             temas = datos[claveTemas].orEmpty().lines().filter { "\t" in it }
                 .associate { it.substringBeforeLast("\t") to (it.substringAfterLast("\t").toLongOrNull() ?: 0L) }
+            ids = datos[claveIds].orEmpty().lines().map { it.split("\t") }.filter { it.size == 2 }
+                .associate { it[0] to it[1] }
+            fichas = datos[claveFichas].orEmpty().lines().map { it.split("\t") }.filter { it.size == 3 }
+                .associate { it[0] to (it[1] to it[2]) }
             var marca = TimeSource.Monotonic.markNow()
             var sinGuardar = 0
             launch {
@@ -234,6 +251,7 @@ internal object Estetica {
                 (sonandoAhora.entry.value as? QueueEntry.StreamingTrack)?.track?.let { t ->
                     val clave = (t.title + " · " + t.artists.firstOrNull()?.name.orEmpty()).replace('\n', ' ').replace('\t', ' ')
                     temas = temas + (clave to ((temas[clave] ?: 0L) + paso))
+                    t.artists.firstOrNull()?.let { a -> if (ids[a.name] != a.id) ids = ids + (a.name to a.id) }
                 }
                 if (transcurrido + paso >= totalMs) {
                     transcurrido = 0L
@@ -247,6 +265,7 @@ internal object Estetica {
                     database.settingsDataStore.edit {
                         it[claveTiempo] = transcurrido
                         it[claveTotal] = escuchado
+                        it[claveIds] = ids.entries.joinToString("\n") { e -> "${e.key}\t${e.value}" }
                         it[claveTemas] = temas.entries.sortedByDescending { e -> e.value }.take(200)
                             .joinToString("\n") { e -> "${e.key}\t${e.value}" }
                         it[claveArtistas] = artistas.entries.sortedByDescending { e -> e.value }.take(100)
@@ -1640,47 +1659,120 @@ cambiar(repo, "import kotlinx.coroutines.flow.map\n", "import kotlinx.coroutines
 
 # Estadísticas en Inicio, en lugar del corazón
 STATS = r"""
+private val TONOS = listOf(Color(0xFF8A5CFF), Color(0xFFFF5C8A), Color(0xFF1E9BE0), Color(0xFF22B573), Color(0xFFFF9F1C))
+
+private fun letra(tam: Int, alfa: Float = 1f, peso: FontWeight = FontWeight.Normal) =
+    TextStyle(color = Color.White.copy(alpha = alfa), fontSize = tam.sp, fontWeight = peso)
+
 @Composable
-internal fun BotonEstadisticas() {
+internal fun BotonEstadisticas(repo: ArtistRepository = koinInject()) {
     var abierto by remember { mutableStateOf(false) }
     val tinta = MillenniumTheme.colors.text
     MillenniumIconButton(onClick = { abierto = true }, style = MillenniumIconButtonStyle.Quiet) {
-        Canvas(Modifier.size(22.dp)) {
-            listOf(0.5f, 1f, 0.7f).forEachIndexed { i, h ->
-                drawRoundRect(tinta, Offset(size.width * (0.08f + i * 0.34f), size.height * (1f - h)),
-                    Size(size.width * 0.18f, size.height * h), CornerRadius(6f))
+        // Mismo estilo que los iconos vecinos: trazo fino en dos tonos
+        Canvas(Modifier.size(24.dp)) {
+            listOf(0.3f, 0.6f, 0.9f, 0.5f, 0.7f).forEachIndexed { i, h ->
+                val x = size.width * (0.1f + i * 0.2f)
+                drawLine(tinta.copy(alpha = if (i == 2 || i == 1) 1f else 0.5f),
+                    Offset(x, size.height * 0.94f), Offset(x, size.height * (0.94f - h * 0.86f)),
+                    strokeWidth = 1.7.dp.toPx(), cap = StrokeCap.Round)
             }
         }
     }
     if (!abierto) return
+    var pestana by remember { mutableStateOf(0) }
+    val top = Estetica.artistas.entries.sortedByDescending { it.value }.take(40)
+    // Busca género y foto de cada artista una sola vez
+    LaunchedEffect(Estetica.ids.size) {
+        for (e in top) {
+            if (e.key in Estetica.fichas) continue
+            val id = Estetica.ids[e.key] ?: continue
+            val artista = runCatching { repo.artistOverview(id) }.getOrNull()?.artist ?: continue
+            Estetica.guardarFicha(e.key, artista.genres.firstOrNull().orEmpty(), artista.thumbnails.maxByOrNull { it.width }?.url.orEmpty())
+        }
+    }
     Dialog(onDismissRequest = { abierto = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
-            Modifier.fillMaxWidth(0.92f).fillMaxHeight(0.85f).clip(RoundedCornerShape(28.dp))
-                .background(Brush.verticalGradient(listOf(Color(0xFF1B2A55), Color(0xFF0C0C12))))
-                .verticalScroll(rememberScrollState()).padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.9f).clip(RoundedCornerShape(28.dp))
+                .background(Brush.verticalGradient(listOf(Color(0xFF241B55), Color(0xFF0B0B11))))
+                .verticalScroll(rememberScrollState()).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            val min = Estetica.escuchado / 60_000L
-            Text("Tus estadísticas", style = TextStyle(color = Color.White, fontSize = 26.sp))
-            Text("${min / 60} h ${min % 60} min escuchados", style = TextStyle(color = Color(0xFF7FD4FF), fontSize = 18.sp))
-            Lista("Artistas más escuchados", Estetica.artistas, Color(0xFF8A5CFF))
-            Lista("Canciones más escuchadas", Estetica.temas, Color(0xFF1E9BE0))
-            Text("Cerrar", style = TextStyle(color = Color.White, fontSize = 16.sp),
-                modifier = Modifier.clickable { abierto = false }.padding(12.dp))
+            Text("Tus estadísticas", style = letra(26, peso = FontWeight.Bold))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Dato("${Estetica.escuchado / 60_000L}", "minutos")
+                Dato("${Estetica.artistas.size}", "artistas")
+                Dato("${Estetica.temas.size}", "canciones")
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Chip("Por género", pestana == 0) { pestana = 0 }
+                Chip("Individual", pestana == 1) { pestana = 1 }
+                Chip("Cerrar") { abierto = false }
+            }
+            if (top.isEmpty()) Text("Pon música y aquí aparecerá", style = letra(14, 0.6f))
+            if (pestana == 0) {
+                val grupos = top.groupBy { Estetica.fichas[it.key]?.first.orEmpty().ifBlank { "Sin género" } }
+                    .entries.sortedByDescending { g -> g.value.sumOf { it.value } }
+                val total = top.sumOf { it.value }.coerceAtLeast(1L)
+                grupos.forEachIndexed { i, g ->
+                    val tiempo = g.value.sumOf { it.value }
+                    val tono = TONOS[i % TONOS.size]
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp))
+                            .background(Brush.linearGradient(listOf(tono, tono.copy(alpha = 0.25f))))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("#${i + 1}  ${g.key.replaceFirstChar { it.uppercase() }}", style = letra(21, peso = FontWeight.Bold))
+                        Text("${tiempo / 60_000L} min · ${tiempo * 100 / total}%", style = letra(13, 0.85f))
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            g.value.take(5).forEach { e ->
+                                Column(Modifier.width(76.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Foto(e.key, 72)
+                                    Text(e.key, style = letra(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("Artistas", style = letra(19, peso = FontWeight.Bold))
+                top.take(10).forEachIndexed { i, e -> Puesto(i, e.key, e.value) { Foto(e.key, 46) } }
+                Text("Canciones", style = letra(19, peso = FontWeight.Bold))
+                Estetica.temas.entries.sortedByDescending { it.value }.take(10)
+                    .forEachIndexed { i, e -> Puesto(i, e.key, e.value) {} }
+            }
         }
     }
 }
 
 @Composable
-private fun Lista(titulo: String, datos: Map<String, Long>, color: Color) {
-    Text(titulo, style = TextStyle(color = Color.White, fontSize = 18.sp))
-    val top = datos.entries.sortedByDescending { it.value }.take(10)
-    if (top.isEmpty()) Text("Aún no hay datos", style = TextStyle(color = Color.White.copy(alpha = 0.6f), fontSize = 14.sp))
-    val mayor = (top.firstOrNull()?.value ?: 1L).coerceAtLeast(1L)
-    top.forEachIndexed { i, e ->
+private fun Dato(valor: String, nombre: String) {
+    Column(Modifier.clip(RoundedCornerShape(16.dp)).background(Color.White.copy(alpha = 0.1f)).padding(12.dp)) {
+        Text(valor, style = letra(20, peso = FontWeight.Bold))
+        Text(nombre, style = letra(12, 0.7f))
+    }
+}
+
+@Composable
+private fun Foto(nombre: String, lado: Int) {
+    Box(Modifier.size(lado.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
+        Text(nombre.take(1).uppercase(), style = letra(18, peso = FontWeight.Bold))
+        val url = Estetica.fichas[nombre]?.second.orEmpty()
+        if (url.isNotEmpty()) AsyncImage(model = url, contentDescription = nombre, contentScale = ContentScale.Crop,
+            modifier = Modifier.size(lado.dp))
+    }
+}
+
+@Composable
+private fun Puesto(i: Int, nombre: String, tiempo: Long, imagen: @Composable () -> Unit) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color.White.copy(alpha = 0.07f)).padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("${i + 1}", style = letra(18, peso = FontWeight.Bold).copy(color = TONOS[i % TONOS.size]))
+        imagen()
         Column {
-            Text("${i + 1}. ${e.key}  ·  ${e.value / 60_000L} min", style = TextStyle(color = Color.White, fontSize = 14.sp), maxLines = 2)
-            Box(Modifier.fillMaxWidth((e.value.toFloat() / mayor).coerceIn(0.03f, 1f)).height(6.dp).clip(RoundedCornerShape(3.dp)).background(color))
+            Text(nombre, style = letra(14), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text("${tiempo / 60_000L} min", style = letra(12, 0.6f))
         }
     }
 }
@@ -1698,10 +1790,22 @@ imports |= {"import " + n for n in (
     "androidx.compose.ui.text.TextStyle", "androidx.compose.ui.unit.sp", "androidx.compose.ui.window.Dialog", "androidx.compose.ui.window.DialogProperties",
     "androidx.compose.ui.geometry.CornerRadius", "androidx.compose.ui.geometry.Offset", "androidx.compose.ui.geometry.Size",
     "org.spotube.millennium.composables.MillenniumIconButton",
-    "org.spotube.millennium.composables.MillenniumIconButtonStyle")}
+    "org.spotube.millennium.composables.MillenniumIconButtonStyle",
+    "coil3.compose.AsyncImage", "org.spotube.spotube.modules.artist.ArtistRepository",
+    "androidx.compose.foundation.horizontalScroll", "androidx.compose.foundation.layout.Row",
+    "androidx.compose.foundation.layout.width", "androidx.compose.foundation.shape.CircleShape",
+    "androidx.compose.ui.Alignment", "androidx.compose.ui.graphics.StrokeCap",
+    "androidx.compose.ui.layout.ContentScale", "androidx.compose.ui.text.font.FontWeight",
+    "androidx.compose.ui.text.style.TextOverflow")}
 escribir(SRC / "commonMain" / PKG / "EsteticaStats.kt",
          "package org.spotube.spotube.modules.shell\n\n" + "\n".join(sorted(imports)) + "\n" + STATS)
 
 inicio = SRC / "commonMain/kotlin/org/spotube/spotube/modules/home/HomeScreen.kt"
 entre(inicio, "                    val supportLabel = stringResource(", "                }\n            })",
       "                    org.spotube.spotube.modules.shell.BotonEstadisticas()\n")
+
+# Ajustes sin la sección "Apoyo"
+ajustes = SRC / "commonMain/kotlin/org/spotube/spotube/modules/settings"
+entre(ajustes / "SettingsScreen.kt", "                supportSection(\n", "                updatesSection(\n", "")
+cambiar(ajustes / "SettingsSidebarLayout.kt", "filter { it != SettingsTab.Desktop || isDesktopPlatform }",
+        "filter { it != SettingsTab.Support && (it != SettingsTab.Desktop || isDesktopPlatform) }")
