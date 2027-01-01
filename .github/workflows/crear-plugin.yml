@@ -27,6 +27,12 @@ jobs:
                   'biography = "§${stats?.monthlyListeners ?: 0}|${stats?.worldRank ?: 0}§${profile?.biography?.text.orEmpty()}",')
           PY
           python3 parche.py
+      # Datos de relleno: solo se usan en pruebas. Nunca pongas aquí tu cuenta.
+      - name: Crear local.properties
+        run: |
+          for dir in spotify_gql_client spotube_plugin_spotify; do
+            printf 'accessToken=x\nspDcCookie=x\nspTCookie=x\n' > "$dir/local.properties"
+          done
       - run: |
           chmod +x gradlew
           ./gradlew :spotube_plugin_spotify:packageProductionPlugin
