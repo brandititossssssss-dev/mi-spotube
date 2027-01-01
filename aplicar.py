@@ -1678,9 +1678,10 @@ private val TONOS = listOf(Color(0xFF8A5CFF), Color(0xFFFF5C8A), Color(0xFF1E9BE
 private fun letra(tam: Int, alfa: Float = 1f, peso: FontWeight = FontWeight.Normal) =
     TextStyle(color = Color.White.copy(alpha = alfa), fontSize = tam.sp, fontWeight = peso)
 
+private var abierto by mutableStateOf(false)
+
 @Composable
 internal fun BotonEstadisticas(repo: ArtistRepository = koinInject(), red: HttpClientFactory = koinInject()) {
-    var abierto by remember { mutableStateOf(false) }
     val tinta = MillenniumTheme.colors.text
     MillenniumIconButton(onClick = { abierto = true }, style = MillenniumIconButtonStyle.Quiet) {
         // Mismo estilo que los iconos vecinos: trazo fino en dos tonos
@@ -1733,16 +1734,23 @@ internal fun BotonEstadisticas(repo: ArtistRepository = koinInject(), red: HttpC
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text("Tus estadísticas", style = letra(27, peso = FontWeight.Bold))
-            Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                    .background(Brush.linearGradient(listOf(TONOS[0], TONOS[2]))).padding(18.dp)
-            ) {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp))
+                .background(Brush.linearGradient(listOf(TONOS[0], TONOS[2]))).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val min = Estetica.escuchado / 60_000L
-                Text("$min", style = letra(44, peso = FontWeight.Bold))
-                Text("minutos escuchados (${min / 60} h ${min % 60} min)", style = letra(14))
-                Text("${todos.size} artistas · ${temas.size} canciones", style = letra(13, 0.8f))
-                todos.firstOrNull()?.let { Text("Artista favorito: ${it.first}", style = letra(13)) }
-                temas.firstOrNull()?.let { Text("Canción favorita: ${it.first}", style = letra(13), maxLines = 2) }
+                Text("♪  Samsongsss · Tu resumen", style = letra(16, peso = FontWeight.Bold))
+                Text("$min", style = letra(52, peso = FontWeight.Bold))
+                Text("minutos escuchados · ${min / 60} h ${min % 60} min", style = letra(14, 0.9f))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("${todos.size}" to "artistas", "${temas.size}" to "canciones").forEach { d ->
+                        Column(Modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.25f)).padding(12.dp)) {
+                            Text(d.first, style = letra(22, peso = FontWeight.Bold))
+                            Text(d.second, style = letra(12, 0.8f))
+                        }
+                    }
+                }
+                todos.firstOrNull()?.let { Text("Artista favorito: ${it.first}", style = letra(14)) }
+                temas.firstOrNull()?.let { Text("Canción favorita: ${it.first}", style = letra(14), maxLines = 2) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Chip("General", pestana == 0) { pestana = 0 }
@@ -1793,7 +1801,10 @@ private fun Barra(titulo: String, dato: String, tono: Color, parte: Float, lista
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             lista.take(cuantos).forEachIndexed { i, a ->
-                Column(Modifier.width(84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val nav: NavigationCommands = koinInject()
+                Column(Modifier.width(84.dp).clickable {
+                    Estetica.ids[a.first]?.let { abierto = false; nav.navigateTo(Routes.Artist(it)) }
+                }, horizontalAlignment = Alignment.CenterHorizontally) {
                     Foto(a.first, 76)
                     Text("#${i + 1}", style = letra(15, peso = FontWeight.Bold))
                     Text(a.first, style = letra(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2093,3 +2104,107 @@ cambiar(manifiesto, '<uses-permission android:name="android.permission.FOREGROUN
         '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />')
 cambiar(manifiesto, "    </application>",
         '        <service\n            android:name=".DescargasService"\n            android:exported="false"\n            android:foregroundServiceType="dataSync" />\n    </application>')
+
+RAIZ = SRC / "commonMain/kotlin/org/spotube/spotube"
+def paquete(texto):
+    for f in RAIZ.rglob("*.kt"):
+        t = f.read_text(encoding="utf-8")
+        if texto in t:
+            return next(l for l in t.splitlines() if l.startswith("package ")).split()[1]
+    sys.exit("No se encontró " + texto)
+extra = [paquete("data class Artist(val artistId: String)") + ".Routes", "org.spotube.spotube.core.navigation.NavigationCommands"]
+stats = RAIZ / "modules/shell/EsteticaStats.kt"
+cambiar(stats, "package org.spotube.spotube.modules.shell\n", "package org.spotube.spotube.modules.shell\n\n" + "".join("import " + e + "\n" for e in extra))
+
+# Tarjeta del artista en el reproductor
+TARJETA = """
+@Composable
+internal fun AcercaDelArtista(actual: NowPlayingDisplay = koinInject(), repo: ArtistRepository = koinInject()) {
+    val entrada by actual.entry.collectAsState()
+    val tema = (entrada as? QueueEntry.StreamingTrack)?.track ?: return
+    val id = tema.artists.firstOrNull()?.id ?: return
+    var artista by remember(id) { mutableStateOf<MetadataArtist.Detailed?>(null) }
+    var todo by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(id) { artista = runCatching { repo.artistOverview(id) }.getOrNull()?.artist }
+    val a = artista ?: return
+    val bruto = a.biography.orEmpty()
+    val cifras = if (bruto.startsWith("§")) bruto.drop(1).substringBefore("§").split("|") else emptyList()
+    val bio = bruto.substringAfterLast("§")
+    val oyentes = cifras.getOrNull(0)?.toLongOrNull() ?: 0L
+    val puesto = cifras.getOrNull(1)?.toIntOrNull() ?: 0
+    val blanco = TextStyle(color = Color.White, fontSize = 14.sp)
+    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color(0xFF282828))) {
+            Box(Modifier.fillMaxWidth().height(240.dp)) {
+                a.thumbnails.maxByOrNull { it.width }?.url?.let {
+                    AsyncImage(model = it, contentDescription = a.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxWidth().height(240.dp))
+                }
+                Text("Acerca del artista", style = blanco.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold), modifier = Modifier.padding(16.dp))
+            }
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (puesto > 0) Text("N.º $puesto en Top Artists", style = blanco)
+                Text(a.name, style = blanco.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold))
+                if (oyentes > 0L) Text("${oyentes / 1_000_000L}.${oyentes / 100_000L % 10} M oyentes mensuales", style = blanco)
+                else a.followersCount?.let { Text("$it seguidores", style = blanco) }
+                if (bio.isNotBlank()) {
+                    Text(bio, style = blanco.copy(color = Color(0xFFBBBBBB)), maxLines = if (todo) 200 else 3, overflow = TextOverflow.Ellipsis)
+                    Text(if (todo) "ver menos" else "ver más", style = blanco, modifier = Modifier.clickable { todo = !todo })
+                }
+            }
+        }
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color(0xFF282828)).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Créditos", style = blanco.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold))
+            tema.artists.forEachIndexed { i, c ->
+                Column {
+                    Text(c.name, style = blanco)
+                    Text(if (i == 0) "Artista principal" else "Artista colaborador", style = blanco.copy(color = Color(0xFF999999), fontSize = 12.sp))
+                }
+            }
+        }
+    }
+}
+"""
+cabeza = stats.read_text(encoding="utf-8").split("\nprivate val TONOS")[0].split("\n")
+imps = {l for l in base.splitlines() + cabeza if l.startswith("import ")}
+imps |= {"import " + paquete("data class Detailed(") if False else "import androidx.compose.runtime.collectAsState"}
+for n in ("MetadataArtist", ):
+    imps |= {l for l in (RAIZ / "modules/artist/ArtistScreen.kt").read_text(encoding="utf-8").splitlines() if l.startswith("import ") and l.endswith("." + n)}
+imps |= {l for f in RAIZ.rglob("TrackPreloader.kt") for l in base.splitlines() if l.endswith(".QueueEntry")}
+escribir(RAIZ / "modules/shell/EsteticaArtista.kt", "package org.spotube.spotube.modules.shell\n\n" + "\n".join(sorted(imps)) + "\n" + TARJETA)
+reproductor = RAIZ / "modules/shell/AppExpandedPlayer.kt"
+r = reproductor.read_text(encoding="utf-8")
+i = r.index("PanelEstetico(")
+i = r.index("\n", i) + 1
+escribir(reproductor, r[:i] + "AcercaDelArtista()\n" + r[i:])
+
+# Atrás cierra el reproductor en vez de salir
+shell = RAIZ / "modules/shell/AppShell.kt"
+cambiar(shell, "        EsteticaGlobal()\n", """        EsteticaGlobal()
+        val atras = androidx.navigationevent.compose.rememberNavigationEventState(currentInfo = androidx.navigationevent.NavigationEventInfo.None)
+        androidx.navigationevent.compose.NavigationBackHandler(
+            state = atras,
+            isBackEnabled = expandedPlayerVisible,
+            onBackCompleted = { scope.launch { sheetState.animateTo(partialDetent) } }
+        )
+""")
+perfil = RAIZ / "modules/artist/ArtistScreen.kt"
+cambiar(perfil, "artist.biography?.takeIf", "artist.biography?.substringAfterLast('§')?.takeIf")
+
+# Nombre, logo e icono
+for f, viejo in ((RAIZ / "modules/home/HomeScreen.kt", '"Samsongsss",'), (RAIZ / "modules/shell/AppSidebar.kt", 'text = "Samsongsss",')):
+    cambiar(f, viejo, viejo.replace("Samsongsss", "♪ Samsongsss"))
+android = SRC / "androidMain"
+cambiar(android / "kotlin/org/spotube/spotube/core/audioplayer/AudioPlayer.android.kt", ".setArtist(artist)\n", '.setArtist("$artist · Samsongsss")\n')
+(android / "res/drawable").mkdir(parents=True, exist_ok=True)
+escribir(android / "res/drawable/media3_notification_small_icon.xml", """<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFF" android:pathData="M12,3v10.55A4,4 0,1 0,14 17V7h4V3z"/>
+</vector>
+""")
+icono = pathlib.Path(__file__).parent / "icono.png"
+if icono.exists():
+    (android / "res/drawable-nodpi").mkdir(parents=True, exist_ok=True)
+    (android / "res/drawable-nodpi/icono_samsongsss.png").write_bytes(icono.read_bytes())
+    for v in ('"@mipmap/ic_launcher"', '"@mipmap/ic_launcher_round"'):
+        cambiar(android / "AndroidManifest.xml", v, '"@drawable/icono_samsongsss"')
