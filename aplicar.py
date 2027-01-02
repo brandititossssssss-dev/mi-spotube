@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aplica nuestros cambios a Spotube. Uso: python3 aplicar.py <carpeta de spotube>
 Los cambios se publican bajo AGPL-3.0-or-later, igual que Spotube."""
-import pathlib, sys
+import pathlib, sys, re
 
 APP = pathlib.Path(sys.argv[1])
 SRC = APP / "composeApp/src"
@@ -2041,16 +2041,23 @@ class DescargasService : Service() {
             val gestor = GlobalContext.get().get<DownloadManager>()
             tarea = alcance.launch {
                 gestor.downloadsFlow
-                    .map { lista -> lista.pendientes() to lista.count { it.status == DownloadStatus.Completed } }
+                    .map { lista ->
+                        val actual = lista.firstOrNull { it.status == DownloadStatus.Downloading }
+                        Triple(lista.pendientes(), lista.count { it.status == DownloadStatus.Completed },
+                            actual?.let { it.title to (it.progress * 100).toInt() })
+                    }
                     .distinctUntilChanged()
-                    .collect { (faltan, listas) ->
+                    .collect { (faltan, listas, actual) ->
                         if (faltan == 0) {
                             tarea?.cancel()
                             tarea = null
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
                         } else {
-                            avisos.notify(ID, aviso("Descargando ${listas + 1} de ${listas + faltan}"))
+                            val parte = actual?.second ?: 0
+                            val avance = (listas * 100 + parte) / (listas + faltan)
+                            avisos.notify(ID, aviso("Descargando ${listas + 1} de ${listas + faltan}" +
+                                (actual?.let { " · ${it.first} · $parte%" } ?: ""), avance))
                         }
                     }
             }
@@ -2058,12 +2065,13 @@ class DescargasService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun aviso(texto: String): Notification {
+    private fun aviso(texto: String, avance: Int? = null): Notification {
         val abrir = packageManager.getLaunchIntentForPackage(packageName)
         return Notification.Builder(this, CANAL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Samsongsss")
             .setContentText(texto)
+            .setProgress(100, avance ?: 0, avance == null)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setContentIntent(abrir?.let { PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE) })
@@ -2208,3 +2216,373 @@ if icono.exists():
     (android / "res/drawable-nodpi/icono_samsongsss.png").write_bytes(icono.read_bytes())
     for v in ('"@mipmap/ic_launcher"', '"@mipmap/ic_launcher_round"'):
         cambiar(android / "AndroidManifest.xml", v, '"@drawable/icono_samsongsss"')
+
+# Tocar el título de la canción abre su álbum
+cambiar(SRC / "commonMain/kotlin/org/spotube/spotube/modules/shell/AppExpandedPlayer.kt",
+        "                        text = playerUiState.title,\n                        style = info.titleStyle,\n",
+        """                        text = playerUiState.title,
+                        modifier = Modifier.clickable {
+                            currentTrack?.album?.id?.let {
+                                navigationCommands.navigateTo(Routes.Album(it))
+                                onCollapse()
+                            }
+                        },
+                        style = info.titleStyle,
+""")
+
+# El título abre el álbum aunque la canción llegue sin ese dato
+expandido = RAIZ / "modules/shell/AppExpandedPlayer.kt"
+entre(expandido, "                        modifier = Modifier.clickable {\n                            currentTrack?.album?.id?.let {",
+      "                        style = info.titleStyle,\n",
+      "                        modifier = Modifier.fillMaxWidth().clickable(onClick = alTocarTitulo(currentTrack, onCollapse)),\n")
+tarjeta = RAIZ / "modules/shell/EsteticaArtista.kt"
+cambiar(tarjeta, "package org.spotube.spotube.modules.shell\n", """package org.spotube.spotube.modules.shell
+
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
+import org.spotube.spotube.core.navigation.NavigationCommands
+import org.spotube.spotube.modules.search.SearchRepository
+import """ + paquete("data class Artist(val artistId: String)") + """.Routes
+""")
+escribir(tarjeta, tarjeta.read_text(encoding="utf-8") + """
+@Composable
+internal fun alTocarTitulo(
+    tema: MetadataTrack?,
+    cerrar: () -> Unit,
+    buscador: SearchRepository = koinInject(),
+    nav: NavigationCommands = koinInject()
+): () -> Unit {
+    val alcance = rememberCoroutineScope()
+    return {
+        if (tema != null) alcance.launch {
+            var album = tema.album?.id.orEmpty()
+            if (album.isBlank()) {
+                // Algunas listas entregan la canción sin álbum: se busca
+                album = runCatching {
+                    val artista = tema.artists.firstOrNull()?.name.orEmpty()
+                    val hallados = buscador.searchTracks(tema.title + " " + artista).items.map { it.data }
+                    val igual = hallados.firstOrNull { it.id == tema.id }
+                        ?: hallados.firstOrNull { it.title.equals(tema.title, true) && it.artists.firstOrNull()?.name == artista }
+                    igual?.album?.id
+                }.getOrNull().orEmpty()
+            }
+            if (album.isNotBlank()) {
+                nav.navigateTo(Routes.Album(album))
+                cerrar()
+            }
+        }
+    }
+}
+""")
+
+# ---- Visualizador a pantalla completa ----
+VISUAL = """
+object Ambiente {
+    var info by mutableStateOf(mapOf<String, String>())
+    var nivel by mutableFloatStateOf(0f)
+    var origen by mutableStateOf("")
+}
+
+@Composable
+internal fun BotonVisualizador() {
+    var abierto by remember { mutableStateOf(false) }
+    Chip("Visualizador") { abierto = true }
+    if (abierto) Dialog(onDismissRequest = { abierto = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Visualizador { abierto = false }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Onda(texto: String, tam: Int, colores: List<Color>, t: Float, fuerza: Float, lleno: Float = 1f) {
+    var n = 0
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.Center) {
+        texto.split(" ").forEach { palabra ->
+            Row {
+                "$palabra ".forEach { letra ->
+                    val i = n++
+                    val color = if (i <= lleno * texto.length) colores[(i / 4 + t.toInt()) % colores.size] else Color(0xFF77777F)
+                    Text(letra.toString(), style = TextStyle(color = color, fontSize = tam.sp, fontWeight = FontWeight.Medium),
+                        modifier = Modifier.graphicsLayer { translationY = sin(t * 4f - i * 0.45f) * (3f + fuerza * 14f) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Visualizador(
+    cerrar: () -> Unit,
+    actual: NowPlayingDisplay = koinInject(),
+    letras: LyricsViewModel = koinViewModel()
+) {
+    val entrada by actual.entry.collectAsState()
+    val posicion by actual.position.collectAsState()
+    val duracion by actual.duration.collectAsState()
+    val estado by letras.uiState.collectAsState()
+    val reloj by letras.clock.collectAsState()
+    val tema = (entrada as? QueueEntry.StreamingTrack)?.track
+    var t by remember { mutableFloatStateOf(0f) }
+    var ahora by remember { mutableLongStateOf(0L) }
+    var nivel by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(reloj) {
+        var antes = 0L
+        while (true) withFrameNanos { n ->
+            if (antes != 0L) t += (n - antes) / 1_000_000_000f
+            antes = n
+            ahora = reloj.nowMs()
+            nivel += ((if (reloj.playing) Ambiente.nivel else 0f) - nivel) * 0.25f
+        }
+    }
+    val colores = Estetica.paleta.ifEmpty { listOf(Estetica.colorPortada) }.map { lerp(it, Color.White, 0.25f) }
+    Column(
+        Modifier.fillMaxSize().background(Color(0xFF07060F)).clickable(onClick = cerrar).verticalScroll(rememberScrollState()).padding(top = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Onda(tema?.artists?.firstOrNull()?.name.orEmpty(), 16, colores, t, nivel)
+        Onda(tema?.title.orEmpty(), 22, colores, t, nivel)
+        Onda(tema?.album?.title.orEmpty(), 13, colores, t, nivel)
+        val linea = if (estado.isSynced) estado.lines.getOrNull(estado.focusIndex) as? LyricsViewLine.Vocal else null
+        val avance = linea?.let { ((ahora - it.start).toFloat() / (it.end - it.start).coerceAtLeast(1L)).coerceIn(0f, 1f) } ?: 1f
+        Onda(linea?.text ?: "♪", 24, colores, t, nivel, avance)
+        Box(Modifier.fillMaxWidth().aspectRatio(1f), contentAlignment = Alignment.Center) {
+            Canvas(Modifier.fillMaxSize()) {
+                val r = size.minDimension / 2f
+                for (j in 0 until 4) for (i in 0 until 60) {
+                    val radio = r * (if (j % 2 == 0) 0.76f else 0.93f) + nivel * r * 0.04f
+                    val a = j * 3.14f + i * 0.04f + t * (if (j % 2 == 0) 0.35f else -0.35f) + (if (j > 1) 1.57f else 0f)
+                    drawCircle(colores[i % colores.size], 2.dp.toPx() * (1f + nivel), center + Offset(cos(a) * radio, sin(a) * radio))
+                }
+                for (j in 0 until 3) {
+                    val onda = Path()
+                    for (i in 0..180) {
+                        val a = i * 0.0349f
+                        val radio = r * (0.52f + j * 0.018f + nivel * 0.07f) + r * (0.01f + nivel * 0.08f) * sin(a * 9 + t * 3 + j) * sin(a * 3 - t * 2)
+                        val x = center.x + cos(a) * radio
+                        val y = center.y + sin(a) * radio
+                        if (i == 0) onda.moveTo(x, y) else onda.lineTo(x, y)
+                    }
+                    drawPath(onda, colores[j % colores.size], style = Stroke(2.dp.toPx()))
+                }
+            }
+            AsyncImage(model = (entrada as? QueueEntry.StreamingTrack)?.artworkUrl, contentDescription = null,
+                contentScale = ContentScale.Crop, modifier = Modifier.fillMaxWidth(0.46f + nivel * 0.03f).aspectRatio(1f).clip(CircleShape))
+        }
+        val d = Ambiente.info
+        val blanco = TextStyle(color = Color.White, fontSize = 13.sp)
+        Column(
+            Modifier.fillMaxWidth().padding(10.dp).clip(RoundedCornerShape(24.dp))
+                .background(Brush.verticalGradient(listOf(lerp(colores.first(), Color.Black, 0.55f), lerp(colores.last(), Color.Black, 0.8f))))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text("⌖ " + (d["ciudad"] ?: "Activa la ubicación"), style = blanco.copy(fontSize = 16.sp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Column {
+                    Text(d["hora"].orEmpty(), style = blanco.copy(fontSize = 30.sp))
+                    Text(d["fecha"].orEmpty(), style = blanco)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(d["temp"] ?: "--°", style = blanco.copy(fontSize = 34.sp))
+                    Text(d["cielo"].orEmpty(), style = blanco)
+                    Text(d["maxmin"].orEmpty(), style = blanco)
+                }
+            }
+            listOf(listOf("sensacion" to "Sensación", "lluvia" to "Lluvia", "humedad" to "Humedad"),
+                listOf("viento" to "Viento", "amanece" to "Amanece", "atardece" to "Atardece"),
+                listOf("bateria" to "Batería")).forEach { fila ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    fila.forEach { Text(it.second + " " + (d[it.first] ?: "--"), style = blanco) }
+                }
+            }
+            Text("Escuchando desde: " + Ambiente.origen.ifBlank { tema?.album?.title.orEmpty() }, style = blanco)
+            Text("Total escuchado: ${Estetica.escuchado / 60_000L} min", style = blanco)
+            val parte = (posicion.inWholeMilliseconds.toFloat() / duracion.inWholeMilliseconds.coerceAtLeast(1L)).coerceIn(0f, 1f)
+            Box(Modifier.fillMaxWidth(parte.coerceAtLeast(0.01f)).height(4.dp).background(colores.first()))
+        }
+        Text("Toca para cerrar", style = blanco.copy(color = Color.Gray))
+    }
+}
+"""
+otros = RAIZ / "modules/shell"
+lineas = set()
+for f in otros.glob("Estetica*.kt"):
+    lineas |= {l for l in f.read_text(encoding="utf-8").splitlines() if l.startswith("import ")}
+for f in otros.glob("*.kt"):
+    t_ = f.read_text(encoding="utf-8")
+    if "fun KaraokeTarjeta(" in t_:
+        lineas |= {l for l in t_.splitlines() if l.startswith("import ")}
+lineas |= {"import " + n for n in ("androidx.compose.foundation.layout.ExperimentalLayoutApi", "androidx.compose.foundation.layout.FlowRow",
+    "androidx.compose.foundation.layout.aspectRatio", "androidx.compose.foundation.layout.fillMaxSize",
+    "androidx.compose.ui.graphics.graphicsLayer", "androidx.compose.ui.graphics.drawscope.Stroke", "androidx.compose.ui.graphics.Path",
+    "androidx.compose.ui.graphics.lerp", "androidx.compose.runtime.mutableFloatStateOf", "kotlin.math.cos", "kotlin.math.sin")}
+escribir(otros / "EsteticaVisual.kt", "package org.spotube.spotube.modules.shell\n\n" + "\n".join(sorted(lineas)) + "\n" + VISUAL)
+r = reproductor.read_text(encoding="utf-8")
+i = r.rfind("\n", 0, r.index("PanelEstetico(")) + 1
+escribir(reproductor, r[:i] + "BotonVisualizador()\n" + r[i:])
+
+# Nombre de la playlist o álbum desde donde se reproduce
+for ruta in ("modules/playlist/PlaylistViewModel.kt", "modules/album/AlbumViewModel.kt"):
+    f = RAIZ / ruta
+    texto = f.read_text(encoding="utf-8")
+    texto, n = re.subn(r'(fun (?:play|shufflePlay)(?:Playlist|Album)(?:FromTrack)?\([^\n]*\{\n\s*val title = [^\n]*\n)',
+                       r'\1        org.spotube.spotube.modules.shell.Ambiente.origen = title\n', texto)
+    if n == 0:
+        sys.exit("Sin punto de origen en " + ruta)
+    f.write_text(texto, encoding="utf-8")
+
+# Audio, ubicación y clima (Android)
+MEDIOS = """package org.spotube.spotube
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationManager
+import android.os.BatteryManager
+import android.os.Looper
+import androidx.media3.common.C
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.sqrt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.spotube.spotube.modules.shell.Ambiente
+
+/** Mide el volumen de lo que suena, sin usar el micrófono. */
+object MedidorAudio : TeeAudioProcessor.AudioBufferSink {
+    private var codificacion = C.ENCODING_PCM_16BIT
+
+    override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
+        codificacion = encoding
+    }
+
+    override fun handleBuffer(buffer: ByteBuffer) {
+        if (codificacion != C.ENCODING_PCM_16BIT) return
+        val datos = buffer.asReadOnlyBuffer().order(ByteOrder.nativeOrder()).asShortBuffer()
+        var suma = 0.0
+        var n = 0
+        var i = 0
+        while (i < datos.limit()) {
+            val v = datos.get(i) / 32768.0
+            suma += v * v
+            n++
+            i += 8
+        }
+        if (n > 0) Ambiente.nivel = (sqrt(suma / n) * 2.5).toFloat().coerceIn(0f, 1f)
+    }
+}
+
+object Entorno {
+    private var iniciado = false
+
+    fun iniciar(actividad: Activity) {
+        val preferencias = actividad.getSharedPreferences("entorno", Context.MODE_PRIVATE)
+        val permiso = Manifest.permission.ACCESS_COARSE_LOCATION
+        if (!preferencias.getBoolean("pedido", false) && actividad.checkSelfPermission(permiso) != PackageManager.PERMISSION_GRANTED) {
+            preferencias.edit().putBoolean("pedido", true).apply()
+            actividad.requestPermissions(arrayOf(permiso), 77)
+        }
+        if (iniciado) return
+        iniciado = true
+        val contexto = actividad.applicationContext
+        MainScope().launch {
+            var ultimoClima = 0L
+            var clima = mapOf<String, String>()
+            while (true) {
+                val ahora = System.currentTimeMillis()
+                if (ahora - ultimoClima > 15 * 60_000L) {
+                    val lugar = ubicacion(contexto)
+                    if (lugar != null) {
+                        val nuevo = withContext(Dispatchers.IO) { runCatching { consultar(contexto, lugar) }.getOrNull() }
+                        if (nuevo != null) {
+                            clima = nuevo
+                            ultimoClima = ahora
+                        }
+                    }
+                }
+                val es = Locale("es", "MX")
+                val bateria = contexto.getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                Ambiente.info = clima + mapOf(
+                    "hora" to SimpleDateFormat("h:mm a", es).format(Date()),
+                    "fecha" to SimpleDateFormat("EEEE, d 'de' MMMM", es).format(Date()),
+                    "bateria" to "$bateria%"
+                )
+                delay(5000)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun ubicacion(contexto: Context): Location? {
+        if (contexto.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null
+        val gestor = contexto.getSystemService(LocationManager::class.java)
+        val ultima = gestor.getProviders(true).firstNotNullOfOrNull { gestor.getLastKnownLocation(it) }
+        if (ultima == null && gestor.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+            runCatching { gestor.requestSingleUpdate(LocationManager.NETWORK_PROVIDER, { _ -> }, Looper.getMainLooper()) }
+        }
+        return ultima
+    }
+
+    private fun consultar(contexto: Context, lugar: Location): Map<String, String> {
+        val j = JSONObject(URL("https://api.open-meteo.com/v1/forecast?latitude=${lugar.latitude}&longitude=${lugar.longitude}" +
+            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code" +
+            "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&timezone=auto").readText())
+        val c = j.getJSONObject("current")
+        val d = j.getJSONObject("daily")
+        fun primero(clave: String) = d.getJSONArray(clave).get(0).toString()
+        val codigo = c.getInt("weather_code")
+        val cielo = when {
+            codigo == 0 -> "Despejado"
+            codigo <= 2 -> "Parcialmente nublado"
+            codigo == 3 -> "Nublado"
+            codigo <= 48 -> "Niebla"
+            codigo <= 67 -> "Lluvia"
+            codigo <= 77 -> "Nieve"
+            codigo <= 86 -> "Chubascos"
+            else -> "Tormenta"
+        }
+        val ciudad = runCatching {
+            @Suppress("DEPRECATION")
+            Geocoder(contexto, Locale("es", "MX")).getFromLocation(lugar.latitude, lugar.longitude, 1)?.firstOrNull()?.locality
+        }.getOrNull() ?: "Tu ubicación"
+        return mapOf(
+            "ciudad" to ciudad, "cielo" to cielo,
+            "temp" to "${c.getDouble("temperature_2m").toInt()}°",
+            "sensacion" to "${c.getDouble("apparent_temperature").toInt()}°",
+            "humedad" to "${c.getInt("relative_humidity_2m")}%",
+            "viento" to "${c.getDouble("wind_speed_10m").toInt()} km/h",
+            "maxmin" to "↑${primero("temperature_2m_max")}° ↓${primero("temperature_2m_min")}°",
+            "lluvia" to "${primero("precipitation_probability_max")}%",
+            "amanece" to primero("sunrise").takeLast(5),
+            "atardece" to primero("sunset").takeLast(5)
+        )
+    }
+}
+"""
+base_a = android / "kotlin/org/spotube/spotube"
+escribir(base_a / "Entorno.kt", MEDIOS)
+cambiar(base_a / "core/audioplayer/AudioPlayer.android.kt",
+        "            .setAudioProcessors(arrayOf(equalizerProcessor))\n",
+        "            .setAudioProcessors(arrayOf(equalizerProcessor, androidx.media3.exoplayer.audio.TeeAudioProcessor(org.spotube.spotube.MedidorAudio)))\n")
+principal = base_a / "MainActivity.kt"
+texto = principal.read_text(encoding="utf-8")
+texto, n = re.subn(r'(super\.onCreate\(savedInstanceState\)\n)', r'\1        Entorno.iniciar(this)\n', texto, count=1)
+if n == 0:
+    sys.exit("No se encontró onCreate")
+principal.write_text(texto, encoding="utf-8")
+cambiar(manifiesto, '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+        '<uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />')
