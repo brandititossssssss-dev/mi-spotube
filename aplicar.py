@@ -2488,17 +2488,23 @@ private class Suave { val puntos = HashMap<Int, Offset>() }
 
 private val animosElegidos = mutableMapOf<String, Int>()
 
-/** 0 normal, 1 rock, 2 triste, 3 electrónica, 4 voz melódica. Se calcula con el título y el género. */
+/** 0 pop, 1 rock, 2 triste, 3 electrónica, 4 balada, 5 banda/regional, 6 cumbia/salsa, 7 urbano, 8 hip hop.
+ *  Devuelve -1 si el título y el género no bastan y hay que guiarse por el sonido. */
 private fun animoDe(titulo: String, genero: String): Int {
     val n = titulo.lowercase()
     val g = genero.lowercase()
     fun hay(texto: String, vararg claves: String) = claves.any { it in texto }
     return when {
         hay(n, "sad", "cry", "alone", "lonely", "hurt", "creep", "triste", "llor", "adiós", "soledad") -> 2
+        hay(g, "banda", "norteñ", "norten", "regional", "mexican", "corrido", "ranchera", "mariachi", "grupero", "sierreñ") -> 5
+        hay(g, "cumbia", "salsa", "merengue", "bachata", "tropical") -> 6
+        hay(g, "reggaeton", "urbano", "dembow") -> 7
+        hay(g, "hip hop", "hip-hop", "rap", "trap", "drill") -> 8
         hay(g, "electro", "edm", "house", "techno", "trance", "dubstep", "dance") -> 3
-        hay(g, "rock", "metal", "punk", "grunge", "hardcore") -> 1
-        hay(g, "soul", "jazz", "classic", "clásic", "ballad", "bolero", "r&b", "vocal", "singer", "opera", "acoustic") -> 4
-        else -> 0
+        hay(g, "rock", "metal", "punk", "grunge", "hardcore", "alternative") -> 1
+        hay(g, "soul", "jazz", "classic", "clásic", "ballad", "balada", "bolero", "r&b", "vocal", "opera", "acoustic") -> 4
+        hay(g, "pop") -> 0
+        else -> -1
     }
 }
 
@@ -2525,8 +2531,17 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
         }
     }
     var elegido by remember(cancion) { mutableStateOf(animosElegidos[cancion]) }
-    val animo = elegido ?: animoDe(cancion, genero)
     val ritmo = remember { Ritmo() }
+    // Sin género claro decide el sonido: rápido y fuerte = electrónica, suave = balada
+    var porSonido by remember(cancion) { mutableIntStateOf(0) }
+    LaunchedEffect(cancion) {
+        while (true) {
+            delay(4000)
+            porSonido = if (ritmo.media < 0.22f) 4 else if (ritmo.paso < 0.47f) 3 else 0
+        }
+    }
+    fun automatico() = animoDe(cancion, genero).let { if (it >= 0) it else porSonido }
+    val animo = elegido ?: automatico()
     val suena by rememberUpdatedState(sonando)
     // Sigue los golpes de bajo de la canción; en pausa se queda quieto
     LaunchedEffect(Unit) {
@@ -2541,7 +2556,7 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
                 ritmo.desde += dt
                 ritmo.fase += dt * 3.1416f / ritmo.paso
                 if (bajo > ritmo.media * 1.12f + 0.02f && ritmo.desde > 0.3f) {
-                    if (ritmo.desde < 1f) ritmo.paso += (ritmo.desde - ritmo.paso) * 0.2f
+                    if (ritmo.desde < 1f) ritmo.paso += (ritmo.desde.coerceIn(0.3f, 0.9f) - ritmo.paso) * 0.2f
                     ritmo.desde = 0f
                     ritmo.fase -= (ritmo.fase - kotlin.math.round(ritmo.fase / 3.1416f) * 3.1416f) * 0.5f
                 }
@@ -2568,7 +2583,7 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
         else -> ((s - 43.5f) / 1.5f).let { entre(derecha, casa, it) - arco(it) }
     }
     val camina = fuera && s >= 1.5f && s < 17f && !(s >= 8.5f && s < 10f)
-    val luna = camina && animo != 2 && animo != 4
+    val luna = camina && (animo == 0 || animo == 3 || animo == 8)
     val baila = fuera && s >= 17f && s < 43.5f
     // Cada canción empieza con un baile distinto y cambia cada 3.5 segundos
     val estilo = if (baila) (((s - 17f) / 3.3f).toInt() + cancion.hashCode().mod(8)) % 8 else -1
@@ -2578,7 +2593,7 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
             .pointerInput(cancion, genero) {
                 // Toque: sale a bailar. Mantener presionado: cambia el ánimo de esta canción
                 detectTapGestures(onTap = { fuera = true }, onLongPress = {
-                    val nuevo = ((elegido ?: animoDe(cancion, genero)) + 1) % 5
+                    val nuevo = ((elegido ?: automatico()) + 1) % 9
                     animosElegidos[cancion] = nuevo
                     elegido = nuevo
                 })
@@ -2590,7 +2605,7 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
         val golpe = sin(ritmo.fase).let { kotlin.math.sign(it) * kotlin.math.sqrt(abs(it)) }
         val giroMJ = fuera && s >= 8.5f && s < 10f
         // En casa o en la pista, si no va caminando, vive la canción
-        val vive = sonando && !camina && (!fuera || baila)
+        val vive = sonando && !luna && (!fuera || baila || (camina && animo != 2 && animo != 4))
         val acostado = vive && animo == 4
         val bote = if (vive && animo != 2 && animo != 4) -abs(golpe) * (1.5f + nivel.coerceIn(0f, 1f) * 2.5f) else 0f
         // Hacia dónde mira: en el Moonwalk va al revés de como avanza
@@ -2633,12 +2648,19 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
         var guitarra = false
         var sentado = false
         val lado = if (golpe > 0f) 1f else -1f
+        // Cada género alterna sus propios pasos cada 8 golpes
+        val vez = (ritmo.fase / 25.13f).toInt()
+        fun turno(vararg pasos: Int) = pasos[vez % pasos.size]
         val paso = when {
             !vive || animo == 4 -> -1
-            animo == 1 -> 8
+            animo == 1 -> turno(8, 8, 10)
             animo == 2 -> 9
-            animo == 3 -> listOf(0, 3, 4, 10)[(ritmo.fase / 25f).toInt() % 4]
-            else -> estilo
+            animo == 3 -> turno(0, 3, 4, 10)
+            animo == 5 -> turno(11, 11, 12)
+            animo == 6 -> turno(12, 12, 5)
+            animo == 7 -> turno(13, 13, 6)
+            animo == 8 -> turno(14, 13, 0)
+            else -> turno(1, 2, 6, 7)
         }
         if (paso >= 0 && paso != 9) { cadera += golpe * 1.5f; cabeza = p(golpe * 1.2f, abs(golpe)) }
         when (paso) {
@@ -2657,6 +2679,28 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
                     rodillaI = p(25f, 31f); pieI = p(27f, 45f); rodillaD = p(28f, 33f); pieD = p(32f, 45f)
                     codoI = p(20f, 24f); manoI = p(26f, 31f); codoD = p(29f, 24f); manoD = p(27f, 32f)
                 }
+            }
+            11 -> { // Banda: zapateado, manos al cinto
+                val alza = abs(golpe) * 7f
+                if (golpe > 0f) { pieI = p(14f, 45f - alza) } else { pieD = p(22f, 45f - alza) }
+                codoI = p(6f, 22f); manoI = p(15f, 29f); codoD = p(30f, 22f); manoD = p(21f, 29f)
+                cadera = golpe * 2f
+            }
+            12 -> { // Cumbia y salsa: paso al lado, una mano al vientre
+                cadera = golpe * 3.5f
+                pieI = p(13f + minOf(0f, golpe) * 7f, 45f); pieD = p(23f + maxOf(0f, golpe) * 7f, 45f)
+                codoI = p(9f, 22f); manoI = p(17f + golpe * 2f, 24f)
+                codoD = p(30f, 17f); manoD = p(30f + golpe * 3f, 7f)
+            }
+            13 -> { // Urbano: rebote bajo y brazos cruzando
+                pieI = p(9f, 45f); pieD = p(27f, 45f); cabeza = p(golpe * 2f, abs(golpe) * 3f)
+                codoI = p(8f + golpe * 4f, 20f); manoI = p(16f + golpe * 9f, 18f)
+                codoD = p(28f + golpe * 4f, 20f); manoD = p(20f + golpe * 9f, 23f)
+            }
+            14 -> { // Hip hop: mano que marca el golpe
+                pieI = p(10f, 45f); pieD = p(26f, 45f); cabeza = p(0f, abs(golpe) * 3.5f)
+                codoD = p(30f, 17f); manoD = p(33f, 13f + abs(golpe) * 11f)
+                codoI = p(8f, 22f); manoI = p(22f, 21f)
             }
             10 -> { // Puño al aire
                 codoD = p(28f, 10f); manoD = p(29f, 1f - abs(golpe) * 5f)
@@ -2705,6 +2749,11 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
             codoI = p(8f, 4f); manoI = p(17f, 4f); codoD = p(28f, 3f); manoD = p(19f, 4f)
             rodillaD = p(30f, 36f); pieD = p(20f, 39f)
         }
+        if (!fuera && vive && !acostado) {
+            pieI = p(13f, 45f); pieD = p(23f, 45f); cadera *= 0.4f; cabeza = cabeza * 0.6f
+            codoI = p(9f, 20f) + (codoI - p(9f, 20f)) * 0.65f; manoI = p(8f, 27f) + (manoI - p(8f, 27f)) * 0.65f
+            codoD = p(27f, 20f) + (codoD - p(27f, 20f)) * 0.65f; manoD = p(28f, 27f) + (manoD - p(28f, 27f)) * 0.65f
+        }
         fun fluido(id: Int, meta: Offset): Offset {
             val antes = suave.puntos[id] ?: meta
             val nuevo = antes + (meta - antes) * 0.35f
@@ -2742,7 +2791,7 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
                 linea(pieI, pieI + p(mira * 3f, 0f), 3.5f); linea(pieD, pieD + p(mira * 3f, 0f), 3.5f)
             }
         }
-        val vuelta = if (giroMJ && s < 9.3f) cos((s - 8.5f) * 15.7f) else if (paso == 5) cos(ritmo.fase) else 1f
+        val vuelta = if (giroMJ && s < 9.3f) cos((s - 8.5f) * 15.7f) else if (paso == 5) cos(ritmo.fase) * (if (fuera) 1f else 0f) + (if (fuera) 0f else 1f) else 1f
         scale(vuelta, 1f, p(18f, 24f)) { translate(0f, if (acostado) 16f * u else 0f) { rotate(if (acostado) -90f else 0f, p(18f, 24f)) {
             if (fuera || sonando) cuerpo(borde, 2f)
             cuerpo(negro, 0f)
@@ -2750,7 +2799,12 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
                 drawCircle(Color.White, 1f * u, p(16f + mira * 2.5f, 5.5f - bote + baja) + cabeza)
                 drawCircle(Color.White, 1f * u, p(20f + mira * 2.5f, 5.5f - bote + baja) + cabeza)
             }
-            if (fuera && !acostado) { // sombrero y guante como Michael Jackson
+            if (animo == 5 && (fuera || sonando) && !acostado) { // tejana para la banda
+                val c = p(18f + mira, 2f - bote + baja) + cabeza
+                drawLine(borde, c + p(-9f, 0f), c + p(9f, 0f), strokeWidth = 2f * u, cap = StrokeCap.Round)
+                drawRect(borde, c + p(-4f, -6f), Size(8f * u, 5.5f * u))
+            }
+            if (fuera && !acostado && (animo == 0 || animo == 3 || animo == 8)) { // sombrero y guante como Michael Jackson
                 val c = p(18f + mira, 2f - bote + baja) + cabeza
                 drawLine(borde, c + p(-7f, 0f), c + p(7f, 0f), strokeWidth = 2.6f * u, cap = StrokeCap.Round)
                 drawRect(negro, c + p(-4f, -5f), Size(8f * u, 4.5f * u))
@@ -2776,6 +2830,7 @@ private fun Visualizador(
     cerrar: () -> Unit,
     contraer: () -> Unit,
     nav: NavigationCommands = koinInject(),
+    red: HttpClientFactory = koinInject(),
     reproductor: AudioPlayerInterface = koinInject(),
     actual: NowPlayingDisplay = koinInject(),
     cola: AudioPlayerQueue = koinInject(),
@@ -2838,6 +2893,15 @@ private fun Visualizador(
     LaunchedEffect(idArtista) {
         if (genero.isEmpty() && idArtista != null) runCatching { repoArtista.artistOverview(idArtista) }.getOrNull()
             ?.artist?.genres?.firstOrNull()?.let { genero = it }
+    }
+    var generoPista by remember(titulo, artista) { mutableStateOf("") }
+    LaunchedEffect(titulo, artista) {
+        if (titulo.isNotEmpty()) generoPista = runCatching {
+            val json = red.default.get("https://itunes.apple.com/search") {
+                parameter("term", "$artista $titulo"); parameter("entity", "song"); parameter("limit", 1)
+            }.bodyAsText()
+            Regex("\\"primaryGenreName\\":\\\\s*\\"([^\\"]+)\\"").find(json)?.groupValues?.get(1)
+        }.getOrNull().orEmpty()
     }
     val salir = { cerrar(); contraer() }
     val abrirAlbum = alTocarTitulo(tema, salir)
@@ -2921,7 +2985,7 @@ private fun Visualizador(
             Control(1, tocando, colores[1], onSiguiente)
         }
     }
-    Monito(casa, pista, medida, colores[1], t, nivel, titulo, genero, tocando) { monitoFuera = it }
+    Monito(casa, pista, medida, colores[1], t, nivel, titulo, "$genero $generoPista", tocando) { monitoFuera = it }
     }
 }
 """
@@ -2938,7 +3002,7 @@ lineas |= {"import " + n for n in ("androidx.compose.foundation.layout.Experimen
     "androidx.compose.ui.graphics.graphicsLayer", "androidx.compose.ui.graphics.drawscope.Stroke", "androidx.compose.ui.graphics.Path",
     "androidx.compose.ui.graphics.lerp", "androidx.compose.runtime.mutableFloatStateOf",
     "androidx.compose.foundation.basicMarquee", "androidx.compose.animation.Crossfade", "androidx.compose.ui.layout.onSizeChanged", "androidx.compose.ui.layout.onGloballyPositioned", "androidx.compose.ui.layout.positionInRoot", "androidx.compose.ui.unit.IntSize", "androidx.compose.foundation.layout.offset", "org.spotube.spotube.modules.artist.ArtistRepository", "androidx.compose.foundation.layout.Spacer", "androidx.compose.foundation.layout.size", "androidx.compose.foundation.border", "androidx.compose.ui.graphics.Shadow",
-    "kotlin.math.abs", "androidx.compose.ui.graphics.drawscope.translate", "androidx.compose.ui.graphics.drawscope.rotate", "androidx.compose.foundation.gestures.detectTapGestures", "androidx.compose.ui.input.pointer.pointerInput", "androidx.compose.runtime.rememberUpdatedState", "androidx.compose.runtime.withFrameNanos", "androidx.compose.ui.graphics.drawscope.scale", "kotlin.math.atan2", "kotlin.math.sqrt", "org.spotube.spotube.core.audioplayer.PlayerState",
+    "kotlin.math.abs", "androidx.compose.runtime.mutableIntStateOf", "androidx.compose.ui.graphics.drawscope.translate", "androidx.compose.ui.graphics.drawscope.rotate", "androidx.compose.foundation.gestures.detectTapGestures", "androidx.compose.ui.input.pointer.pointerInput", "androidx.compose.runtime.rememberUpdatedState", "androidx.compose.runtime.withFrameNanos", "androidx.compose.ui.graphics.drawscope.scale", "kotlin.math.atan2", "kotlin.math.sqrt", "org.spotube.spotube.core.audioplayer.PlayerState",
     "org.spotube.spotube.core.audioplayer.AudioPlayerQueue", "org.spotube.spotube.core.audioplayer.QueueCollectionEntry", "kotlin.math.cos", "kotlin.math.sin")}
 escribir(otros / "EsteticaVisual.kt", "package org.spotube.spotube.modules.shell\n\n" + "\n".join(sorted(lineas)) + "\n" + VISUAL)
 r = reproductor.read_text(encoding="utf-8")
