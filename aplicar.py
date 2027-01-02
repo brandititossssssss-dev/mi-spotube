@@ -3305,3 +3305,167 @@ ARENA_ANDROID = 'package org.spotube.spotube.modules.shell\n\nimport android.ann
 escribir(android / "kotlin/org/spotube/spotube/modules/shell/ArenaSonora.android.kt", ARENA_ANDROID)
 for plataforma in ("jvm", "ios"):
     escribir(SRC / (plataforma + "Main") / PKG / ("ArenaSonora." + plataforma + ".kt"), 'package org.spotube.spotube.modules.shell\n\nimport androidx.compose.foundation.layout.Box\nimport androidx.compose.runtime.Composable\nimport androidx.compose.ui.Modifier\nimport androidx.compose.ui.graphics.Color\n\n@Composable\ninternal actual fun ArenaSonora(modifier: Modifier, colores: List<Color>, titulo: String, sonando: Boolean, onPantalla: () -> Unit) {\n    Box(modifier)\n}\n')
+
+# ---- Letras sin internet, portadas guardadas y canciones locales al abrir ----
+SINRED = r'''package org.spotube.spotube.modules.shell
+
+import io.ktor.client.request.get
+import io.ktor.client.request.parameter
+import io.ktor.client.statement.bodyAsBytes
+import io.ktor.client.statement.bodyAsText
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.koin.mp.KoinPlatform
+import org.spotube.spotube.core.network.HttpClientFactory
+import org.spotube.spotube.modules.library.local_tracks.media.LocalMediaFolder
+
+private fun red() = KoinPlatform.getKoin().get<HttpClientFactory>().default
+
+internal object Letras {
+    private fun clave(titulo: String, artista: String) =
+        (titulo.trim() + "|" + artista.substringBefore(",").trim()).lowercase()
+
+    /** Letra sincronizada (LRC): primero la guardada; si no, se baja de LRCLIB y se guarda. */
+    suspend fun obtener(titulo: String, artista: String): String? {
+        val k = clave(titulo, artista)
+        Estetica.leerLetra(k)?.let { return it }
+        val lrc = runCatching {
+            withTimeoutOrNull(8000) {
+                val texto = red().get("https://lrclib.net/api/search") {
+                    parameter("track_name", titulo)
+                    parameter("artist_name", artista.substringBefore(","))
+                }.bodyAsText()
+                Json.parseToJsonElement(texto).jsonArray.firstNotNullOfOrNull {
+                    it.jsonObject["syncedLyrics"]?.jsonPrimitive?.contentOrNull?.takeIf { l -> l.isNotBlank() }
+                }
+            }
+        }.getOrNull() ?: return null
+        Estetica.guardarLetra(k, lrc)
+        return lrc
+    }
+}
+
+/** Conserva las portadas que ya se habían conseguido antes de volver a escanear. */
+internal fun conservarPortadas(nuevas: List<LocalMediaFolder>, antes: List<LocalMediaFolder>): List<LocalMediaFolder> {
+    val guardadas = antes.flatMap { it.tracks }.filter { it.coverBytes != null }.associate { it.path to it.coverBytes }
+    return nuevas.map { c -> c.copy(tracks = c.tracks.map { if (it.coverBytes == null) it.copy(coverBytes = guardadas[it.path]) else it }) }
+}
+
+/** Completa las portadas que faltan: otra canción del mismo álbum o el catálogo de iTunes. */
+internal suspend fun completarPortadas(carpetas: List<LocalMediaFolder>): List<LocalMediaFolder> {
+    val halladas = HashMap<String, ByteArray>()
+    val todas = carpetas.flatMap { it.tracks }
+    fun clave(album: String?, nombre: String) = (album?.takeIf { it.isNotBlank() } ?: nombre).trim().lowercase()
+    todas.forEach { t -> t.coverBytes?.takeIf { it.isNotEmpty() }?.let { halladas[clave(t.album, t.name)] = it } }
+    var fallos = 0
+    var pedidas = 0
+    for (t in todas) {
+        val k = clave(t.album, t.name)
+        if (k in halladas || fallos >= 3 || pedidas >= 80) continue
+        pedidas++
+        runCatching {
+            withTimeoutOrNull(8000) {
+                val json = red().get("https://itunes.apple.com/search") {
+                    parameter("term", t.artists.firstOrNull().orEmpty() + " " + (t.album ?: t.name))
+                    parameter("entity", "song")
+                    parameter("limit", 1)
+                }.bodyAsText()
+                Regex("\"artworkUrl100\":\\s*\"([^\"]+)\"").find(json)?.groupValues?.get(1)
+                    ?.let { halladas[k] = red().get(it.replace("100x100", "480x480")).bodyAsBytes() }
+            }
+            fallos = 0
+        }.onFailure { fallos++ }
+    }
+    return carpetas.map { c ->
+        c.copy(tracks = c.tracks.map { if (it.coverBytes == null) it.copy(coverBytes = halladas[clave(it.album, it.name)]) else it })
+    }
+}
+'''
+escribir(RAIZ / "modules/shell/SinInternet.kt", SINRED)
+
+estado = next(f for f in (RAIZ / "modules/shell").glob("*.kt") if "fun guardarFicha(" in f.read_text(encoding="utf-8"))
+cambiar(estado, "    fun guardarFicha(", """    suspend fun leerLetra(clave: String): String? =
+        db?.settingsDataStore?.data?.first()?.get(androidx.datastore.preferences.core.stringPreferencesKey("letra_" + clave))
+
+    suspend fun guardarLetra(clave: String, lrc: String) {
+        db?.settingsDataStore?.edit { it[androidx.datastore.preferences.core.stringPreferencesKey("letra_" + clave)] = lrc }
+    }
+
+    fun guardarFicha(""")
+
+# La letra se baja junto con cada descarga
+descargas = RAIZ / "modules/downloads/DownloadManager.kt"
+cambiar(descargas, "org.spotube.spotube.modules.shell.Estetica.marcarDescargada(track.id, savedLocation)",
+    "org.spotube.spotube.modules.shell.Estetica.marcarDescargada(track.id, savedLocation)\n"
+    "            scope.launch { org.spotube.spotube.modules.shell.Letras.obtener(track.title, track.artists.firstOrNull()?.name.orEmpty()) }")
+
+# Sin internet (o en canciones locales) se usa la letra guardada
+letras = RAIZ / "modules/lyrics/LyricsViewModel.kt"
+cambiar(letras, "                is QueueEntry.LocalTrack -> return@launch\n", """                is QueueEntry.LocalTrack -> {
+                    val id = entry.url
+                    currentTrackId = id
+                    header.value = TrackHeader(entry.name, entry.artists.joinToString(", "))
+                    loaded.value = LoadedLyrics(isLoading = true)
+                    val lineas = guardada(entry.name, entry.artists.firstOrNull().orEmpty(), entry.duration)
+                    if (currentTrackId == id) loaded.value = lineas ?: LoadedLyrics()
+                    return@launch
+                }
+""")
+# La fuente de letras de siempre va primero; lo guardado entra si falla o no trae nada
+cambiar(letras, """                    loaded.value = LoadedLyrics()
+                    return@launch
+                }
+                val lyrics""", """                    loaded.value = guardada(track.title, track.artists.firstOrNull()?.name.orEmpty(), track.durationMs) ?: LoadedLyrics()
+                    return@launch
+                }
+                val lyrics""")
+cambiar(letras, """                )
+            } catch (e: Exception) {
+                loaded.update { it.copy(isLoading = false, error = e.message) }
+""", """                )
+                if (lines.isEmpty()) guardada(track.title, track.artists.firstOrNull()?.name.orEmpty(), track.durationMs)
+                    ?.let { if (currentTrackId == track.id) loaded.value = it }
+            } catch (e: Exception) {
+                val local = guardada(track.title, track.artists.firstOrNull()?.name.orEmpty(), track.durationMs)
+                if (currentTrackId == track.id) {
+                    if (local != null) loaded.value = local else loaded.update { it.copy(isLoading = false, error = e.message) }
+                }
+""")
+cambiar(letras, "    init {\n", """    private suspend fun guardada(titulo: String, artista: String, duracion: Long): LoadedLyrics? {
+        val lrc = org.spotube.spotube.modules.shell.Letras.obtener(titulo, artista) ?: return null
+        val synced = org.spotube.plugin_interfaces.plugin_apis.lyrics.LrcParser.parse(lrc)
+        if (synced.isEmpty()) return null
+        val lines = buildLyricsLines(synced = synced, plain = null, trackDurationMs = duracion)
+        return LoadedLyrics(lines = lines, isSynced = true)
+    }
+
+    init {
+""")
+cambiar(letras, "                if (trackId != null && trackId != currentTrackId) {",
+    "                if (entry is QueueEntry.LocalTrack && entry.url != currentTrackId) loadLyrics()\n"
+    "                if (trackId != null && trackId != currentTrackId) {")
+
+# Portadas: no se pierden al reescanear y las que faltan se buscan y quedan guardadas
+media = RAIZ / "modules/library/local_tracks/media/LocalMediaLibraryCoordinator.kt"
+cambiar(media, "                    folders = folders,\n",
+    "                    folders = org.spotube.spotube.modules.shell.conservarPortadas(folders, _cacheState.value.folders),\n")
+cambiar(media, "                _cacheState.value = cacheRepository.save(cache)\n", """                _cacheState.value = cacheRepository.save(cache)
+                scope.launch {
+                    val completas = org.spotube.spotube.modules.shell.completarPortadas(cache.folders)
+                    refreshMutex.withLock {
+                        if (_cacheState.value.indexedAtEpochMs == cache.indexedAtEpochMs && completas != cache.folders) {
+                            _cacheState.value = cacheRepository.save(cache.copy(folders = completas))
+                        }
+                    }
+                }
+""")
+
+# Canciones locales: pedir el permiso de música al entrar
+cambiar(RAIZ / "modules/library/local_tracks/LibraryLocalTracksScreen.kt",
+    "    LaunchedEffect(permission.isGranted) { viewModel.onPermissionChanged(permission.isGranted) }\n",
+    "    LaunchedEffect(permission.isGranted) { viewModel.onPermissionChanged(permission.isGranted) }\n"
+    "    LaunchedEffect(Unit) { if (!permission.isGranted) permission.requestPermission() }\n")
