@@ -2239,11 +2239,8 @@ tarjeta = RAIZ / "modules/shell/EsteticaArtista.kt"
 cambiar(tarjeta, "package org.spotube.spotube.modules.shell\n", """package org.spotube.spotube.modules.shell
 
 import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.launch
 import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
-import org.spotube.spotube.core.navigation.NavigationCommands
 import org.spotube.spotube.modules.search.SearchRepository
-import """ + paquete("data class Artist(val artistId: String)") + """.Routes
 """)
 escribir(tarjeta, tarjeta.read_text(encoding="utf-8") + """
 @Composable
@@ -2281,48 +2278,293 @@ VISUAL = """
 object Ambiente {
     var info by mutableStateOf(mapOf<String, String>())
     var nivel by mutableFloatStateOf(0f)
+    var graves by mutableFloatStateOf(0f)
+    var agudos by mutableFloatStateOf(0f)
     var origen by mutableStateOf("")
+    var nombres by mutableStateOf(mapOf<String, String>())
 }
 
 @Composable
-internal fun BotonVisualizador() {
+internal fun BotonVisualizador(onAnterior: () -> Unit, onPlay: () -> Unit, onSiguiente: () -> Unit) {
     var abierto by remember { mutableStateOf(false) }
     Chip("Visualizador") { abierto = true }
     if (abierto) Dialog(onDismissRequest = { abierto = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Visualizador { abierto = false }
+        Visualizador(onAnterior, onPlay, onSiguiente, cerrar = { abierto = false })
     }
 }
 
+/** Texto en ola, con brillo y los colores del álbum. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Onda(texto: String, tam: Int, colores: List<Color>, t: Float, fuerza: Float, lleno: Float = 1f) {
+private fun Onda(texto: String, tam: Int, colores: List<Color>, t: Float, fuerza: Float, peso: FontWeight, cantado: Int = -1) {
     var n = 0
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.Center) {
-        texto.split(" ").forEach { palabra ->
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.Center) {
+        val palabras = texto.split(" ")
+        palabras.forEachIndexed { p, palabra ->
             Row {
-                "$palabra ".forEach { letra ->
+                (if (p < palabras.lastIndex) "$palabra " else palabra).forEach { letra ->
                     val i = n++
-                    val color = if (i <= lleno * texto.length) colores[(i / 4 + t.toInt()) % colores.size] else Color(0xFF77777F)
-                    Text(letra.toString(), style = TextStyle(color = color, fontSize = tam.sp, fontWeight = FontWeight.Medium),
-                        modifier = Modifier.graphicsLayer { translationY = sin(t * 4f - i * 0.45f) * (3f + fuerza * 14f) })
+                    // cantado >= 0 es la letra sincronizada: se colorea conforme avanza
+                    val color = when {
+                        cantado < 0 -> colores[(i / 4 + t.toInt()) % colores.size]
+                        i < cantado -> colores[1]
+                        else -> Color(0xFF77747F)
+                    }
+                    Text(letra.toString(), style = TextStyle(color = color, fontSize = tam.sp, fontWeight = peso,
+                            shadow = if (cantado < 0) Shadow(color.copy(alpha = 0.7f), Offset.Zero, 20f) else null),
+                        modifier = Modifier.graphicsLayer { translationY = sin(t * 4f - i * 0.45f) * (4f + fuerza * 6f).dp.toPx() })
                 }
             }
         }
     }
 }
 
+private const val PUNTOS = 220
+private const val VUELTA = 6.2831855f
+
+private fun poligono(n: Int): (Float) -> Float = { a ->
+    val paso = VUELTA / n
+    cos(paso / 2f) / cos((a + VUELTA / 4f).mod(paso) - paso / 2f)
+}
+
+private fun estrella(n: Int): (Float) -> Float = { a ->
+    val paso = VUELTA / n
+    val x = (a + VUELTA / 4f).mod(paso) / paso
+    val pico = if (x < 0.5f) 1f - 2f * x else 2f * x - 1f
+    0.5f + 0.5f * pico * pico
+}
+
+private fun flor(n: Int): (Float) -> Float = { a -> sqrt(abs(cos((a + VUELTA / 4f) * n / 2f))) }
+
+private fun corazon(): (Float) -> Float {
+    val puntos = List(720) { i ->
+        val u = i * VUELTA / 720
+        val x = 16f * sin(u) * sin(u) * sin(u)
+        val y = -(13f * cos(u) - 5f * cos(2 * u) - 2f * cos(3 * u) - cos(4 * u)) - 2f
+        atan2(y, x).mod(VUELTA) to sqrt(x * x + y * y)
+    }.sortedBy { it.first }
+    return { a ->
+        val buscado = a.mod(VUELTA)
+        (puntos.firstOrNull { it.first >= buscado } ?: puntos.first()).second
+    }
+}
+
+/** Las 29 figuras que siguen a las órbitas, todas alrededor de la portada sin taparla. */
+private val FIGURAS: List<FloatArray> by lazy {
+    val formas = listOf<(Float) -> Float>(
+        corazon(), estrella(5), poligono(3), flor(5), poligono(4), estrella(6), { 1f },
+        flor(4), poligono(5), estrella(4), { a -> 1f + 0.12f * sin(a * 10) }, poligono(6), flor(6),
+        estrella(8), { a -> if (sin(a * 8) > 0f) 1f else 0.75f }, poligono(7), flor(3), estrella(3),
+        { a -> 0.4f + cos(a) * cos(a) }, poligono(8), estrella(10), flor(8),
+        { a -> 1f + 0.8f * cos(a + VUELTA / 4f).coerceAtLeast(0f).let { it * it * it * it * it * it } },
+        estrella(7), { a -> if (minOf(abs(sin(a)), abs(cos(a))) < 0.38f) 1f else 0.55f },
+        { a -> 0.7f + 0.3f * abs(sin(a * 8)) }, estrella(12), { a -> if (sin(a * 12) > 0f) 1f else 0.8f },
+        { a -> 0.8f + 0.2f * abs(sin(a * 12)) })
+    formas.map { forma ->
+        val r = FloatArray(PUNTOS) { forma(it * VUELTA / PUNTOS) }
+        val menor = r.minOf { it }
+        val rango = r.maxOf { it } - menor
+        FloatArray(PUNTOS) { if (rango < 0.01f) 0.74f else 0.61f + 0.24f * (r[it] - menor) / rango }
+    }
+}
+
+/** Posición (ángulo, radio) de la partícula i; la figura 0 son las dos órbitas de siempre. */
+private fun particula(figura: Int, i: Int, t: Float): Offset {
+    if (figura == 0) {
+        return if (i < 100) Offset(3.35f + i * 3.93f / 100 + t * 0.35f, 0.686f)
+        else Offset(6.07f + (i - 100) * 3.93f / 120 - t * 0.3f, 0.837f)
+    }
+    val radios = FIGURAS[figura - 1]
+    val a = (i * VUELTA / PUNTOS + t * 0.15f).mod(VUELTA)
+    val x = a / VUELTA * PUNTOS
+    val j = x.toInt() % PUNTOS
+    val radio = radios[j] + (radios[(j + 1) % PUNTOS] - radios[j]) * (x - x.toInt())
+    return Offset(a, radio)
+}
+
+/** Portada redonda con sus anillos ondulantes y las partículas que forman 30 figuras. */
+@Composable
+private fun Orbitas(portada: Any?, colores: List<Color>, t: Float, nivel: Float, graves: Float, agudos: Float, parte: Float) {
+    Box(Modifier.fillMaxWidth().aspectRatio(1.15f), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val r = size.width / 2f
+            // La figura cambia conforme avanza la canción, con una transición suave
+            val avance = (parte * 30f).coerceIn(0f, 29.999f)
+            val figura = avance.toInt()
+            val mezcla = ((avance - figura) * 3f).coerceAtMost(1f)
+            val lado = 1.6.dp.toPx() * (1f + agudos * 0.9f)
+            for (i in 0 until PUNTOS) {
+                fun punto(f: Int): Offset {
+                    val p = particula(f, i, t)
+                    val d = r * p.y + graves * r * 0.02f
+                    return Offset(cos(p.x) * d, sin(p.x) * d)
+                }
+                var lugar = punto(figura)
+                if (figura > 0 && mezcla < 1f) {
+                    val antes = punto(figura - 1)
+                    lugar = antes + (lugar - antes) * mezcla
+                }
+                drawRect(colores[i % colores.size], center + lugar - Offset(lado / 2f, lado / 2f), Size(lado, lado))
+            }
+            // Anillos: los graves los empujan y los agudos los hacen vibrar
+            for (j in 0 until 3) {
+                val onda = Path()
+                for (i in 0..360) {
+                    val a = i * 0.0174533f
+                    val radio = r * (0.465f + j * 0.018f + graves * 0.05f) +
+                        r * (0.008f + graves * 0.035f) * sin(a * 10 + t * 3 + j * 0.4f) * (0.8f + 0.2f * sin(a * 3 - t * 2)) +
+                        r * agudos * 0.022f * sin(a * 36 - t * 11 + j)
+                    val x = center.x + cos(a) * radio
+                    val y = center.y + sin(a) * radio
+                    if (i == 0) onda.moveTo(x, y) else onda.lineTo(x, y)
+                }
+                onda.close()
+                val color = colores[(j + 1) % colores.size]
+                drawPath(onda, color.copy(alpha = 0.18f), style = Stroke(9.dp.toPx()))
+                drawPath(onda, color, style = Stroke(1.8.dp.toPx()))
+            }
+        }
+        Box(Modifier.fillMaxWidth(0.41f + nivel * 0.03f).aspectRatio(1f).clip(CircleShape).background(colores.first())) {
+            AsyncImage(model = portada, contentDescription = null, contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize())
+        }
+    }
+}
+
+/** Botón redondo de anterior (-1), pausa o play (0) y siguiente (1). */
+@Composable
+private fun Control(tipo: Int, sonando: Boolean, fondo: Color, alTocar: () -> Unit) {
+    val lado = if (tipo == 0) 60.dp else 46.dp
+    val base = Modifier.size(lado).clip(CircleShape)
+    val aspecto = if (tipo == 0) base.background(fondo) else base.border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+    Box(aspecto.clickable(onClick = alTocar), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(if (tipo == 0) 22.dp else 18.dp)) {
+            val w = size.width
+            val h = size.height
+            val tinta = if (tipo == 0) Color(0xFF07060F) else Color.White
+            fun triangulo(desde: Float, hasta: Float) = Path().apply {
+                moveTo(desde, h * 0.15f)
+                lineTo(hasta, h * 0.5f)
+                lineTo(desde, h * 0.85f)
+                close()
+            }
+            when {
+                tipo < 0 -> {
+                    drawRect(tinta, Offset(w * 0.15f, h * 0.15f), Size(w * 0.14f, h * 0.7f))
+                    drawPath(triangulo(w * 0.85f, w * 0.29f), tinta)
+                }
+                tipo > 0 -> {
+                    drawPath(triangulo(w * 0.15f, w * 0.71f), tinta)
+                    drawRect(tinta, Offset(w * 0.71f, h * 0.15f), Size(w * 0.14f, h * 0.7f))
+                }
+                sonando -> {
+                    drawRect(tinta, Offset(w * 0.18f, h * 0.1f), Size(w * 0.22f, h * 0.8f))
+                    drawRect(tinta, Offset(w * 0.6f, h * 0.1f), Size(w * 0.22f, h * 0.8f))
+                }
+                else -> drawPath(triangulo(w * 0.22f, w * 0.9f), tinta)
+            }
+        }
+    }
+}
+
+/** Widget: atardecer con estrellas, clima, datos y lo que sigue. */
+@Composable
+private fun WidgetAncho(colores: List<Color>, t: Float, origen: String, siguiente: String, parte: Float) {
+    val d = Ambiente.info
+    val blanco = TextStyle(color = Color.White, fontSize = 12.sp)
+    val fuerte = blanco.copy(fontWeight = FontWeight.Medium)
+    val base = colores.first()
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp).clip(RoundedCornerShape(22.dp))
+            .drawBehind {
+                val horizonte = 80.dp.toPx()
+                val alto = size.height.coerceAtLeast(horizonte + 1f)
+                drawRect(Brush.verticalGradient(
+                    0f to lerp(base, Color.Black, 0.74f),
+                    (horizonte / alto) to base,
+                    ((horizonte + 8.dp.toPx()) / alto).coerceAtMost(1f) to lerp(base, Color.Black, 0.82f),
+                    1f to Color(0xFF07060F),
+                    startY = 0f, endY = alto))
+                for (i in 0 until 55) {
+                    val x = (i * 0.6180339f % 1f) * size.width
+                    val y = (i * 0.7548776f % 1f) * horizonte * 0.92f
+                    val luz = 0.45f + 0.4f * sin(t * 2f + i * 1.7f)
+                    drawCircle(Color.White.copy(alpha = luz.coerceIn(0.05f, 0.9f)), (if (i % 7 == 0) 1.2f else 0.7f).dp.toPx(), Offset(x, y))
+                }
+                // Silueta de pie sobre el horizonte
+                val cx = size.width - 23.dp.toPx()
+                val negro = Color(0xFF07060F)
+                drawCircle(negro, 5.dp.toPx(), Offset(cx, 39.dp.toPx()))
+                drawRect(negro, Offset(cx - 5.5f.dp.toPx(), 45.dp.toPx()), Size(11.dp.toPx(), 20.dp.toPx()))
+                drawRect(negro, Offset(cx - 4.5f.dp.toPx(), 64.dp.toPx()), Size(3.5f.dp.toPx(), 15.dp.toPx()))
+                drawRect(negro, Offset(cx + 1.dp.toPx(), 64.dp.toPx()), Size(3.5f.dp.toPx(), 15.dp.toPx()))
+            }
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(Modifier.fillMaxWidth().height(72.dp).padding(start = 3.dp, end = 34.dp)) {
+            Column(Modifier.weight(1.15f)) {
+                val ciudad = d["ciudad"] ?: "Activa la ubicación"
+                Text("⌖ " + ciudad + if (origen.isBlank()) "" else " · " + origen, style = fuerte, maxLines = 1,
+                    modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE))
+                Text(d["hora"].orEmpty(), maxLines = 1,
+                    style = fuerte.copy(fontSize = 24.sp, shadow = Shadow(base, Offset.Zero, 24f)))
+                Text(d["fecha"].orEmpty(), style = blanco.copy(fontSize = 10.sp), maxLines = 1)
+            }
+            Text(d["temp"] ?: "--°", style = blanco.copy(fontSize = 32.sp, fontWeight = FontWeight.Light),
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp))
+            Column(Modifier.weight(0.85f).padding(top = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(d["cielo"].orEmpty(), style = fuerte.copy(fontSize = 11.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(d["maxmin"].orEmpty(), style = blanco.copy(fontSize = 10.sp), maxLines = 1)
+                Text("Sensación " + (d["sensacion"] ?: "--"), style = blanco.copy(fontSize = 10.sp), maxLines = 1)
+            }
+        }
+        listOf(listOf("lluvia" to "Lluvia", "humedad" to "Humedad", "viento" to "Viento"),
+            listOf("amanece" to "Amanece", "atardece" to "Atardece", "bateria" to "Batería")).forEach { fila ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                fila.forEach { dato ->
+                    Row(Modifier.weight(1f).height(25.dp).clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.4f)).padding(horizontal = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(dato.second, style = blanco.copy(color = colores.last(), fontSize = 9.sp), maxLines = 1)
+                        Text(d[dato.first] ?: "--", style = blanco.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold), maxLines = 1)
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(start = 3.dp, end = 3.dp, top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Siguiente: " + siguiente, style = fuerte.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold), maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 8.dp))
+            Text("Hoy: " + (d["hoy"] ?: "0") + " min escuchados", style = blanco.copy(fontSize = 10.sp), maxLines = 1)
+        }
+        Box(Modifier.fillMaxWidth().padding(horizontal = 3.dp).height(3.dp).background(Color.White.copy(alpha = 0.18f))) {
+            Box(Modifier.fillMaxWidth(parte).height(3.dp).background(colores[1]))
+        }
+    }
+}
+
 @Composable
 private fun Visualizador(
+    onAnterior: () -> Unit,
+    onPlay: () -> Unit,
+    onSiguiente: () -> Unit,
     cerrar: () -> Unit,
+    reproductor: AudioPlayerInterface = koinInject(),
     actual: NowPlayingDisplay = koinInject(),
+    cola: AudioPlayerQueue = koinInject(),
     letras: LyricsViewModel = koinViewModel()
 ) {
     val entrada by actual.entry.collectAsState()
     val posicion by actual.position.collectAsState()
     val duracion by actual.duration.collectAsState()
+    val entradas by cola.queueFlow.collectAsState()
+    val coleccion by cola.currentCollectionEntryFlow.collectAsState()
     val estado by letras.uiState.collectAsState()
+    val situacion by reproductor.playerStateFlow.collectAsState()
+    val tocando = situacion == PlayerState.PLAYING
+    var graves by remember { mutableFloatStateOf(0f) }
+    var agudos by remember { mutableFloatStateOf(0f) }
     val reloj by letras.clock.collectAsState()
-    val tema = (entrada as? QueueEntry.StreamingTrack)?.track
     var t by remember { mutableFloatStateOf(0f) }
     var ahora by remember { mutableLongStateOf(0L) }
     var nivel by remember { mutableFloatStateOf(0f) }
@@ -2332,76 +2574,73 @@ private fun Visualizador(
             if (antes != 0L) t += (n - antes) / 1_000_000_000f
             antes = n
             ahora = reloj.nowMs()
-            nivel += ((if (reloj.playing) Ambiente.nivel else 0f) - nivel) * 0.25f
+            val suena = reproductor.playerStateFlow.value == PlayerState.PLAYING
+            nivel += ((if (suena) Ambiente.nivel else 0f) - nivel) * 0.25f
+            // Suben de golpe y bajan despacio, para que se note el ritmo
+            val g = if (suena) Ambiente.graves else 0f
+            val a = if (suena) Ambiente.agudos else 0f
+            graves += (g - graves) * (if (g > graves) 0.6f else 0.15f)
+            agudos += (a - agudos) * (if (a > agudos) 0.6f else 0.2f)
         }
     }
-    val colores = Estetica.paleta.ifEmpty { listOf(Estetica.colorPortada) }.map { lerp(it, Color.White, 0.25f) }
+    // Tres tonos sacados de la portada
+    val paleta = Estetica.paleta.ifEmpty { listOf(Estetica.colorPortada) }
+    val colores = listOf(
+        lerp(paleta[0], Color.White, 0.15f),
+        lerp(paleta[1 % paleta.size], Color.White, 0.3f),
+        lerp(paleta[2 % paleta.size], Color.White, 0.55f))
+
+    val sonando = entrada
+    val tema = (sonando as? QueueEntry.StreamingTrack)?.track
+    val local = sonando as? QueueEntry.LocalTrack
+    val artista = tema?.artists?.firstOrNull()?.name ?: local?.artists?.firstOrNull().orEmpty()
+    val titulo = tema?.title ?: local?.name.orEmpty()
+    val album = tema?.album?.title ?: local?.album.orEmpty()
+    // De dónde se está escuchando, según la cola real
+    val lista = coleccion
+    val origen = when (lista) {
+        is QueueCollectionEntry.Playlist -> Ambiente.nombres[lista.id] ?: "Playlist"
+        is QueueCollectionEntry.Album -> album
+        QueueCollectionEntry.SavedTracks -> "Tus me gusta"
+        null -> album
+    }
+    var lugar = entradas.indexOf(sonando)
+    if (lugar < 0 && tema != null) lugar = entradas.indexOfFirst { (it as? QueueEntry.StreamingTrack)?.track?.id == tema.id }
+    val despues = if (lugar >= 0) entradas.getOrNull(lugar + 1) else null
+    val siguiente = when (despues) {
+        is QueueEntry.StreamingTrack -> despues.track.title
+        is QueueEntry.LocalTrack -> despues.name
+        null -> "fin de la lista"
+    }
+
     Column(
-        Modifier.fillMaxSize().background(Color(0xFF07060F)).clickable(onClick = cerrar).verticalScroll(rememberScrollState()).padding(top = 28.dp),
+        Modifier.fillMaxSize().background(Color(0xFF07060F)).clickable(onClick = cerrar).verticalScroll(rememberScrollState())
+            .padding(top = 28.dp, bottom = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Onda(tema?.artists?.firstOrNull()?.name.orEmpty(), 16, colores, t, nivel)
-        Onda(tema?.title.orEmpty(), 22, colores, t, nivel)
-        Onda(tema?.album?.title.orEmpty(), 13, colores, t, nivel)
+        Onda(artista, 15, colores, t, nivel, FontWeight.Medium)
+        Onda(titulo, 22, colores, t, nivel, FontWeight.Bold)
+        Onda(album, 12, colores, t, nivel, FontWeight.Normal)
         val linea = if (estado.isSynced) estado.lines.getOrNull(estado.focusIndex) as? LyricsViewLine.Vocal else null
-        val avance = linea?.let { ((ahora - it.start).toFloat() / (it.end - it.start).coerceAtLeast(1L)).coerceIn(0f, 1f) } ?: 1f
-        Onda(linea?.text ?: "♪", 24, colores, t, nivel, avance)
-        Box(Modifier.fillMaxWidth().aspectRatio(1f), contentAlignment = Alignment.Center) {
-            Canvas(Modifier.fillMaxSize()) {
-                val r = size.minDimension / 2f
-                for (j in 0 until 4) for (i in 0 until 60) {
-                    val radio = r * (if (j % 2 == 0) 0.76f else 0.93f) + nivel * r * 0.04f
-                    val a = j * 3.14f + i * 0.04f + t * (if (j % 2 == 0) 0.35f else -0.35f) + (if (j > 1) 1.57f else 0f)
-                    drawCircle(colores[i % colores.size], 2.dp.toPx() * (1f + nivel), center + Offset(cos(a) * radio, sin(a) * radio))
-                }
-                for (j in 0 until 3) {
-                    val onda = Path()
-                    for (i in 0..180) {
-                        val a = i * 0.0349f
-                        val radio = r * (0.52f + j * 0.018f + nivel * 0.07f) + r * (0.01f + nivel * 0.08f) * sin(a * 9 + t * 3 + j) * sin(a * 3 - t * 2)
-                        val x = center.x + cos(a) * radio
-                        val y = center.y + sin(a) * radio
-                        if (i == 0) onda.moveTo(x, y) else onda.lineTo(x, y)
-                    }
-                    drawPath(onda, colores[j % colores.size], style = Stroke(2.dp.toPx()))
-                }
-            }
-            AsyncImage(model = (entrada as? QueueEntry.StreamingTrack)?.artworkUrl, contentDescription = null,
-                contentScale = ContentScale.Crop, modifier = Modifier.fillMaxWidth(0.46f + nivel * 0.03f).aspectRatio(1f).clip(CircleShape))
+        val proxima = if (estado.isSynced) estado.lines.drop((estado.focusIndex + 1).coerceAtLeast(0))
+            .firstOrNull { it is LyricsViewLine.Vocal } as? LyricsViewLine.Vocal else null
+        val texto = linea?.text ?: "♪"
+        val cantado = linea?.let {
+            (((ahora - it.start).toFloat() / (it.end - it.start).coerceAtLeast(1L)).coerceIn(0f, 1f) * texto.length).toInt()
+        } ?: texto.length
+        val gris = Color(0xFF77747F)
+        Box(Modifier.fillMaxWidth().padding(top = 8.dp)) { Onda(texto, 20, colores, t, nivel, FontWeight.Medium, cantado) }
+        Text(proxima?.text.orEmpty(), style = TextStyle(color = gris, fontSize = 15.sp, textAlign = TextAlign.Center),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp))
+        val parte = (posicion.inWholeMilliseconds.toFloat() / duracion.inWholeMilliseconds.coerceAtLeast(1L)).coerceIn(0f, 1f)
+        Orbitas(sonando?.artworkModel, colores, t, nivel, graves, agudos, parte)
+        WidgetAncho(colores, t, origen, siguiente, parte)
+        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(30.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Control(-1, tocando, colores[1], onAnterior)
+            Control(0, tocando, colores[1], onPlay)
+            Control(1, tocando, colores[1], onSiguiente)
         }
-        val d = Ambiente.info
-        val blanco = TextStyle(color = Color.White, fontSize = 13.sp)
-        Column(
-            Modifier.fillMaxWidth().padding(10.dp).clip(RoundedCornerShape(24.dp))
-                .background(Brush.verticalGradient(listOf(lerp(colores.first(), Color.Black, 0.55f), lerp(colores.last(), Color.Black, 0.8f))))
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text("⌖ " + (d["ciudad"] ?: "Activa la ubicación"), style = blanco.copy(fontSize = 16.sp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Column {
-                    Text(d["hora"].orEmpty(), style = blanco.copy(fontSize = 30.sp))
-                    Text(d["fecha"].orEmpty(), style = blanco)
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(d["temp"] ?: "--°", style = blanco.copy(fontSize = 34.sp))
-                    Text(d["cielo"].orEmpty(), style = blanco)
-                    Text(d["maxmin"].orEmpty(), style = blanco)
-                }
-            }
-            listOf(listOf("sensacion" to "Sensación", "lluvia" to "Lluvia", "humedad" to "Humedad"),
-                listOf("viento" to "Viento", "amanece" to "Amanece", "atardece" to "Atardece"),
-                listOf("bateria" to "Batería")).forEach { fila ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    fila.forEach { Text(it.second + " " + (d[it.first] ?: "--"), style = blanco) }
-                }
-            }
-            Text("Escuchando desde: " + Ambiente.origen.ifBlank { tema?.album?.title.orEmpty() }, style = blanco)
-            Text("Total escuchado: ${Estetica.escuchado / 60_000L} min", style = blanco)
-            val parte = (posicion.inWholeMilliseconds.toFloat() / duracion.inWholeMilliseconds.coerceAtLeast(1L)).coerceIn(0f, 1f)
-            Box(Modifier.fillMaxWidth(parte.coerceAtLeast(0.01f)).height(4.dp).background(colores.first()))
-        }
-        Text("Toca para cerrar", style = blanco.copy(color = Color.Gray))
     }
 }
 """
@@ -2416,18 +2655,22 @@ for f in otros.glob("*.kt"):
 lineas |= {"import " + n for n in ("androidx.compose.foundation.layout.ExperimentalLayoutApi", "androidx.compose.foundation.layout.FlowRow",
     "androidx.compose.foundation.layout.aspectRatio", "androidx.compose.foundation.layout.fillMaxSize",
     "androidx.compose.ui.graphics.graphicsLayer", "androidx.compose.ui.graphics.drawscope.Stroke", "androidx.compose.ui.graphics.Path",
-    "androidx.compose.ui.graphics.lerp", "androidx.compose.runtime.mutableFloatStateOf", "kotlin.math.cos", "kotlin.math.sin")}
+    "androidx.compose.ui.graphics.lerp", "androidx.compose.runtime.mutableFloatStateOf",
+    "androidx.compose.foundation.basicMarquee", "androidx.compose.foundation.border", "androidx.compose.ui.graphics.Shadow",
+    "kotlin.math.abs", "kotlin.math.atan2", "kotlin.math.sqrt", "org.spotube.spotube.core.audioplayer.PlayerState",
+    "org.spotube.spotube.core.audioplayer.AudioPlayerQueue", "org.spotube.spotube.core.audioplayer.QueueCollectionEntry", "kotlin.math.cos", "kotlin.math.sin")}
 escribir(otros / "EsteticaVisual.kt", "package org.spotube.spotube.modules.shell\n\n" + "\n".join(sorted(lineas)) + "\n" + VISUAL)
 r = reproductor.read_text(encoding="utf-8")
 i = r.rfind("\n", 0, r.index("PanelEstetico(")) + 1
-escribir(reproductor, r[:i] + "BotonVisualizador()\n" + r[i:])
+escribir(reproductor, r[:i] + "BotonVisualizador(::onSkipPrevious, ::onPlayPause, ::onSkipNext)\n" + r[i:])
 
 # Nombre de la playlist o álbum desde donde se reproduce
 for ruta in ("modules/playlist/PlaylistViewModel.kt", "modules/album/AlbumViewModel.kt"):
     f = RAIZ / ruta
     texto = f.read_text(encoding="utf-8")
     texto, n = re.subn(r'(fun (?:play|shufflePlay)(?:Playlist|Album)(?:FromTrack)?\([^\n]*\{\n\s*val title = [^\n]*\n)',
-                       r'\1        org.spotube.spotube.modules.shell.Ambiente.origen = title\n', texto)
+                       r'\1        org.spotube.spotube.modules.shell.Ambiente.' +
+                       ('nombres += playlistId to title' if 'Playlist' in ruta else 'origen = title') + r'\n', texto)
     if n == 0:
         sys.exit("Sin punto de origen en " + ruta)
     f.write_text(texto, encoding="utf-8")
@@ -2451,6 +2694,7 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.sqrt
@@ -2461,28 +2705,51 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.spotube.spotube.modules.shell.Ambiente
+import org.spotube.spotube.modules.shell.Estetica
 
 /** Mide el volumen de lo que suena, sin usar el micrófono. */
 object MedidorAudio : TeeAudioProcessor.AudioBufferSink {
     private var codificacion = C.ENCODING_PCM_16BIT
+    private var canales = 2
+    private var corteGraves = 0.03
+    private var corteAgudos = 0.4
+    private var bajo = 0.0
+    private var medio = 0.0
 
     override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
         codificacion = encoding
+        canales = channelCount.coerceAtLeast(1)
+        // Filtros simples: graves por debajo de 200 Hz y agudos por encima de 4000 Hz
+        val hz = sampleRateHz.coerceAtLeast(8000).toDouble()
+        corteGraves = 1.0 - kotlin.math.exp(-2.0 * kotlin.math.PI * 200.0 / hz)
+        corteAgudos = 1.0 - kotlin.math.exp(-2.0 * kotlin.math.PI * 4000.0 / hz)
+        bajo = 0.0
+        medio = 0.0
     }
 
     override fun handleBuffer(buffer: ByteBuffer) {
         if (codificacion != C.ENCODING_PCM_16BIT) return
         val datos = buffer.asReadOnlyBuffer().order(ByteOrder.nativeOrder()).asShortBuffer()
         var suma = 0.0
+        var sumaGraves = 0.0
+        var sumaAgudos = 0.0
         var n = 0
         var i = 0
         while (i < datos.limit()) {
             val v = datos.get(i) / 32768.0
+            bajo += corteGraves * (v - bajo)
+            medio += corteAgudos * (v - medio)
             suma += v * v
+            sumaGraves += bajo * bajo
+            sumaAgudos += (v - medio) * (v - medio)
             n++
-            i += 8
+            i += canales
         }
-        if (n > 0) Ambiente.nivel = (sqrt(suma / n) * 2.5).toFloat().coerceIn(0f, 1f)
+        if (n > 0) {
+            Ambiente.nivel = (sqrt(suma / n) * 2.5).toFloat().coerceIn(0f, 1f)
+            Ambiente.graves = (sqrt(sumaGraves / n) * 3.5).toFloat().coerceIn(0f, 1f)
+            Ambiente.agudos = (sqrt(sumaAgudos / n) * 9.0).toFloat().coerceIn(0f, 1f)
+        }
     }
 }
 
@@ -2499,42 +2766,77 @@ object Entorno {
         if (iniciado) return
         iniciado = true
         val contexto = actividad.applicationContext
+        val es = Locale("es", "MX")
+        // Lo último guardado se muestra desde el primer momento
+        var clima = leer(preferencias.getString("clima", null))
+        Ambiente.nombres = leer(preferencias.getString("nombres", null)) + Ambiente.nombres
+        var nombresGuardados = Ambiente.nombres
+        var lugarClima: Location? = null
+        var ultimoClima = 0L
+        var ultimaBusqueda = 0L
+        var consultando = false
+        var totalAnterior = 0L
         MainScope().launch {
-            var ultimoClima = 0L
-            var clima = mapOf<String, String>()
             while (true) {
                 val ahora = System.currentTimeMillis()
-                if (ahora - ultimoClima > 15 * 60_000L) {
+                if (!consultando && ahora - ultimaBusqueda > 30_000L) {
+                    ultimaBusqueda = ahora
                     val lugar = ubicacion(contexto)
-                    if (lugar != null) {
-                        val nuevo = withContext(Dispatchers.IO) { runCatching { consultar(contexto, lugar) }.getOrNull() }
-                        if (nuevo != null) {
-                            clima = nuevo
-                            ultimoClima = ahora
+                    val anterior = lugarClima
+                    if (lugar != null && (anterior == null || lugar.distanceTo(anterior) > 2000f || ahora - ultimoClima > 15 * 60_000L)) {
+                        consultando = true
+                        // Aparte, para que el reloj no se detenga si la red tarda
+                        launch {
+                            val nuevo = withContext(Dispatchers.IO) { runCatching { consultar(contexto, lugar) }.getOrNull() }
+                            if (nuevo != null) {
+                                clima = nuevo
+                                lugarClima = lugar
+                                ultimoClima = System.currentTimeMillis()
+                                preferencias.edit().putString("clima", JSONObject(nuevo).toString()).apply()
+                            }
+                            consultando = false
                         }
                     }
                 }
-                val es = Locale("es", "MX")
+                val dia = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                var hoy = if (preferencias.getString("dia", "") == dia) preferencias.getLong("hoy", 0L) else 0L
+                val total = Estetica.escuchado
+                val paso = total - totalAnterior
+                if (totalAnterior > 0L && paso > 0L && paso < 600_000L) hoy += paso
+                totalAnterior = total
+                preferencias.edit().putString("dia", dia).putLong("hoy", hoy).apply()
+                if (nombresGuardados != Ambiente.nombres) {
+                    nombresGuardados = Ambiente.nombres
+                    preferencias.edit().putString("nombres", JSONObject(nombresGuardados).toString()).apply()
+                }
                 val bateria = contexto.getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                val turno = if (Calendar.getInstance().get(Calendar.AM_PM) == Calendar.AM) "a.m." else "p.m."
                 Ambiente.info = clima + mapOf(
-                    "hora" to SimpleDateFormat("h:mm a", es).format(Date()),
+                    "hora" to SimpleDateFormat("h:mm", es).format(Date()) + " " + turno,
                     "fecha" to SimpleDateFormat("EEEE, d 'de' MMMM", es).format(Date()),
-                    "bateria" to "$bateria%"
+                    "bateria" to "$bateria%",
+                    "hoy" to "${hoy / 60_000L}"
                 )
-                delay(5000)
+                delay(2000)
             }
         }
     }
+
+    private fun leer(texto: String?): Map<String, String> = runCatching {
+        val j = JSONObject(texto.orEmpty())
+        j.keys().asSequence().associateWith { j.getString(it) }
+    }.getOrDefault(emptyMap())
 
     @SuppressLint("MissingPermission")
     private fun ubicacion(contexto: Context): Location? {
         if (contexto.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null
         val gestor = contexto.getSystemService(LocationManager::class.java)
-        val ultima = gestor.getProviders(true).firstNotNullOfOrNull { gestor.getLastKnownLocation(it) }
-        if (ultima == null && gestor.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+        val proveedores = gestor.getProviders(true)
+        if (LocationManager.NETWORK_PROVIDER in proveedores) {
+            // Pide la posición actual; se usa en la siguiente vuelta
             runCatching { gestor.requestSingleUpdate(LocationManager.NETWORK_PROVIDER, { _ -> }, Looper.getMainLooper()) }
         }
-        return ultima
+        return proveedores.mapNotNull { gestor.getLastKnownLocation(it) }.maxByOrNull { it.time }
     }
 
     private fun consultar(contexto: Context, lugar: Location): Map<String, String> {
@@ -2547,7 +2849,7 @@ object Entorno {
         val codigo = c.getInt("weather_code")
         val cielo = when {
             codigo == 0 -> "Despejado"
-            codigo <= 2 -> "Parcialmente nublado"
+            codigo <= 2 -> "Parcial nublado"
             codigo == 3 -> "Nublado"
             codigo <= 48 -> "Niebla"
             codigo <= 67 -> "Lluvia"
@@ -2567,7 +2869,7 @@ object Entorno {
             "viento" to "${c.getDouble("wind_speed_10m").toInt()} km/h",
             "maxmin" to "↑${primero("temperature_2m_max")}° ↓${primero("temperature_2m_min")}°",
             "lluvia" to "${primero("precipitation_probability_max")}%",
-            "amanece" to primero("sunrise").takeLast(5),
+            "amanece" to primero("sunrise").takeLast(5).removePrefix("0"),
             "atardece" to primero("sunset").takeLast(5)
         )
     }
