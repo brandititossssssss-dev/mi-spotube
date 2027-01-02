@@ -3469,3 +3469,103 @@ cambiar(RAIZ / "modules/library/local_tracks/LibraryLocalTracksScreen.kt",
     "    LaunchedEffect(permission.isGranted) { viewModel.onPermissionChanged(permission.isGranted) }\n",
     "    LaunchedEffect(permission.isGranted) { viewModel.onPermissionChanged(permission.isGranted) }\n"
     "    LaunchedEffect(Unit) { if (!permission.isGranted) permission.requestPermission() }\n")
+
+# ---- Descargas: aviso, pausa, cancelar, errores y filtro ----
+gestor_kt = RAIZ / "modules/downloads/DownloadManager.kt"
+cambiar(gestor_kt, "    fun cancel(id: String) {\n", """    var enPausa by androidx.compose.runtime.mutableStateOf(false)
+        private set
+
+    private suspend fun detener(estado: DownloadStatus) {
+        val activas = queueMutex.withLock { activeJobs.values.toList().also { activeJobs.clear() } }
+        activas.forEach { it.cancel(); it.join() }
+        downloadsMap.update { map ->
+            map.mapValues { (_, d) ->
+                val sigue = d.status == DownloadStatus.Queued || d.status == DownloadStatus.Downloading ||
+                    d.status == DownloadStatus.Cancelled && estado == DownloadStatus.Queued && d.progress > 0f
+                if (sigue) d.copy(status = estado, progress = 0f, downloadedBytes = 0L) else d
+            }
+        }
+    }
+
+    fun pausarTodo() {
+        enPausa = true
+        scope.launch { detener(DownloadStatus.Queued) }
+    }
+
+    fun reanudarTodo() {
+        enPausa = false
+        scope.launch { processQueue() }
+    }
+
+    fun cancelarTodo() {
+        enPausa = true
+        scope.launch {
+            detener(DownloadStatus.Cancelled)
+            enPausa = false
+        }
+    }
+
+    fun cancel(id: String) {
+""")
+cambiar(gestor_kt, "                val activeCount = activeJobs", "                if (enPausa) break\n                val activeCount = activeJobs")
+cambiar(gestor_kt, "if (intento <= 3) {", "if (intento <= 5) {")
+# Si no hay enlace con el formato de descarga, se prueba con el de reproducción
+cambiar(gestor_kt, "                    progressiveOnly = true))\n            if (streamInfo == null) {", """                    progressiveOnly = true))
+                ?: streamingUrlRepository.resolveStreamInfo(
+                    track,
+                    forceRefresh = true,
+                    request = StreamRequest(
+                        format = settings.streamingMusicFormat,
+                        quality = settings.streamingMusicQuality,
+                        progressiveOnly = true))
+            if (streamInfo == null) {""")
+# Los que se pausan vuelven a la cola
+cambiar(gestor_kt, "map + (item.id to it.copy(status = DownloadStatus.Cancelled))\n",
+        "map + (item.id to it.copy(status = if (enPausa) DownloadStatus.Queued else DownloadStatus.Cancelled, progress = 0f))\n")
+
+avisos = RAIZ / "modules/shell/EsteticaDescargas.kt"
+cambiar(avisos, '                actual?.let { Text("${it.title}', '''                Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                    Text(if (gestor.enPausa) "▶ Reanudar" else "❚❚ Pausar", style = blanco(14),
+                        modifier = Modifier.clickable { if (gestor.enPausa) gestor.reanudarTodo() else gestor.pausarTodo() }.padding(4.dp))
+                    Text("✕ Cancelar", style = blanco(14), modifier = Modifier.clickable { gestor.cancelarTodo() }.padding(4.dp))
+                }
+                actual?.let { Text("${it.title}''')
+cambiar(avisos, '            lista.sortedBy { it.status.sortOrder() }.forEach { d ->\n', '''            var soloErrores by remember { mutableStateOf(false) }
+            if (fallos > 0) {
+                Text(if (soloErrores) "← Ver todas" else "Ver las $fallos con error",
+                    style = blanco(14).copy(color = Color(0xFFF0997B)),
+                    modifier = Modifier.clickable { soloErrores = !soloErrores }.padding(6.dp))
+                if (soloErrores) {
+                    Text("Reintentar todas", style = blanco(14), modifier = Modifier.clickable {
+                        lista.filter { it.status is DownloadStatus.Failed }.forEach { gestor.retry(it.id) }
+                    }.padding(6.dp))
+                    lista.filter { it.status is DownloadStatus.Failed }.forEach {
+                        Text(it.title + " — " + it.artists + "\\n" + it.errorMessage.orEmpty(), style = blanco(11), maxLines = 3)
+                    }
+                }
+            }
+            lista.filter { !soloErrores || it.status is DownloadStatus.Failed }.sortedBy { it.status.sortOrder() }.forEach { d ->
+''')
+
+# Filtro Descargadas / No descargadas en las listas
+tl = RAIZ / "core/ui/component/TrackList.kt"
+cambiar(tl, "    val visibleTracks = remember(tracks, normalizedQuery, sortBy) {\n",
+        "    var descarga by rememberSaveable { mutableStateOf(0) }\n"
+        "    val bajadas = org.spotube.spotube.modules.shell.Estetica.descargadas\n"
+        "    val visibleTracks = remember(tracks, normalizedQuery, sortBy, descarga, bajadas) {\n"
+        "        val base = if (descarga == 0) tracks else tracks.filter { (it.id in bajadas) == (descarga == 1) }\n")
+cambiar(tl, "            tracks\n        } else {\n            tracks.filter { track ->", "            base\n        } else {\n            base.filter { track ->")
+cambiar(tl, """                                onClick = { sortBy = option },
+                                selected = sortBy == option)
+                        },""", """                                onClick = { sortBy = option; if (option == TrackSortOption.None) descarga = 0 },
+                                selected = sortBy == option)
+                        } + listOf("Descargadas", "No Descargadas").mapIndexed { i, nombre ->
+                            AdaptiveMenuItem(label = nombre, onClick = { descarga = i + 1 }, selected = descarga == i + 1)
+                        },""")
+
+# Sin este permiso Android oculta la barra de descargas
+cambiar(android / "kotlin/org/spotube/spotube/MainActivity.kt", "        super.onCreate(savedInstanceState)\n",
+        "        super.onCreate(savedInstanceState)\n"
+        "        if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(\"android.permission.POST_NOTIFICATIONS\"), 4712)\n")
+cambiar(gestor_kt, "package org.spotube.spotube.modules.downloads\n",
+        "package org.spotube.spotube.modules.downloads\n\nimport androidx.compose.runtime.getValue\nimport androidx.compose.runtime.setValue\n")
