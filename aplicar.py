@@ -2484,6 +2484,8 @@ private var ultimoPaseo = TimeSource.Monotonic.markNow()
 
 private class Ritmo { var fase = 0f; var media = 0f; var desde = 0f; var paso = 0.5f }
 
+private class Suave { val puntos = HashMap<Int, Offset>() }
+
 private val animosElegidos = mutableMapOf<String, Int>()
 
 /** 0 normal, 1 rock, 2 triste, 3 electrónica, 4 voz melódica. Se calcula con el título y el género. */
@@ -2503,7 +2505,7 @@ private fun animoDe(titulo: String, genero: String): Int {
 /** El monito del widget: saluda en su sitio y cada 10 minutos (o al tocarlo) salta junto al
  *  visualizador, hace Moonwalk por la pista y baila varios estilos antes de volver. */
 @Composable
-private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t: Float, nivel: Float, cancion: String, genero: String, sonando: Boolean) {
+private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t: Float, nivel: Float, cancion: String, genero: String, sonando: Boolean, avisar: (Boolean) -> Unit) {
     if (casa == Offset.Zero) return
     val paseo = remember { Animatable(0f) }
     var fuera by remember { mutableStateOf(false) }
@@ -2546,10 +2548,12 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
             }
         }
     }
+    LaunchedEffect(fuera) { avisar(fuera) }
+    val suave = remember { Suave() }
     val densidad = LocalDensity.current.density
     // Segundos del espectáculo: salto, Moonwalk de ida y vuelta, bailes y salto a casa
     val s = paseo.value * 45f
-    val suelo = pista.y + medida.height * 0.84f - 39f * densidad
+    val suelo = pista.y + medida.height - 41f * densidad
     val derecha = Offset(pista.x + medida.width * 0.87f, suelo)
     val izquierda = Offset(pista.x + medida.width * 0.10f, suelo)
     fun entre(a: Offset, b: Offset, f: Float) = Offset(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
@@ -2558,15 +2562,16 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
         !fuera || medida == IntSize.Zero -> casa
         s < 1.5f -> entre(casa, derecha, s / 1.5f) - arco(s / 1.5f)
         s < 8.5f -> entre(derecha, izquierda, (s - 1.5f) / 7f)
-        s < 15.5f -> entre(izquierda, derecha, (s - 8.5f) / 7f)
+        s < 10f -> izquierda
+        s < 17f -> entre(izquierda, derecha, (s - 10f) / 7f)
         s < 43.5f -> derecha
         else -> ((s - 43.5f) / 1.5f).let { entre(derecha, casa, it) - arco(it) }
     }
-    val camina = fuera && s >= 1.5f && s < 15.5f
+    val camina = fuera && s >= 1.5f && s < 17f && !(s >= 8.5f && s < 10f)
     val luna = camina && animo != 2 && animo != 4
-    val baila = fuera && s >= 15.5f && s < 43.5f
+    val baila = fuera && s >= 17f && s < 43.5f
     // Cada canción empieza con un baile distinto y cambia cada 3.5 segundos
-    val estilo = if (baila) (((s - 15.5f) / 3.5f).toInt() + cancion.hashCode().mod(8)) % 8 else -1
+    val estilo = if (baila) (((s - 17f) / 3.3f).toInt() + cancion.hashCode().mod(8)) % 8 else -1
     Canvas(
         Modifier.offset { IntOffset((lugar.x - 18.dp.toPx()).toInt(), (lugar.y - 6.dp.toPx()).toInt()) }
             .size(36.dp, 48.dp)
@@ -2581,16 +2586,19 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
     ) {
         val u = 1.dp.toPx()
         val negro = Color(0xFF07060F)
-        val golpe = sin(ritmo.fase)
+        // Golpe seco: llega rápido a la pose y la sostiene
+        val golpe = sin(ritmo.fase).let { kotlin.math.sign(it) * kotlin.math.sqrt(abs(it)) }
+        val giroMJ = fuera && s >= 8.5f && s < 10f
         // En casa o en la pista, si no va caminando, vive la canción
         val vive = sonando && !camina && (!fuera || baila)
         val acostado = vive && animo == 4
-        val bote = if (vive && animo != 2 && animo != 4) abs(golpe) * (1.5f + nivel.coerceIn(0f, 1f) * 4f) else 0f
+        val bote = if (vive && animo != 2 && animo != 4) -abs(golpe) * (1.5f + nivel.coerceIn(0f, 1f) * 2.5f) else 0f
         // Hacia dónde mira: en el Moonwalk va al revés de como avanza
-        val mira = if (acostado) 1f else if (!camina) 0f else if ((s < 8.5f) == luna) 1f else -1f
+        val mira = if (acostado) 1f else if (!camina) 0f else if ((s < 9.25f) == luna) 1f else -1f
         fun p(x: Float, y: Float) = Offset(x * u, y * u)
 
         var cadera = 0f
+        var cabeza = p(0f, 0f)
         var codoI = p(9f, 20f); var manoI = p(8f, 27f)
         var codoD = p(27f, 20f); var manoD = p(28f, 27f)
         var rodillaI = p(14f, 38f); var pieI = p(13f, 45f)
@@ -2600,21 +2608,28 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
             codoD = p(29f, 12f); manoD = p(31f + sin(t * 11f) * 2.5f, 4f)
         }
         if (luna) {
-            val c = (ritmo.fase / 6.2832f) % 1f
+            // Los pies van atados a la distancia recorrida: uno queda clavado en punta y el otro se desliza
+            val medio = 14f
+            val recorrido = abs(lugar.x - (if (s < 9f) derecha.x else izquierda.x)) / u
+            val c = (recorrido / (medio * 2f)) % 1f
             val f = (c * 2f) % 1f
-            val apoyado = p(18f + mira * (6f - 12f * f), 45f)
-            val punta = p(18f + mira * (-6f + 12f * f), 43f)
-            val recta = p((18f * u + apoyado.x) / (2f * u), 38f)
-            val doblada = p((18f * u + punta.x) / (2f * u) + mira * 4f, 37f)
-            if (c < 0.5f) { pieI = apoyado; rodillaI = recta; pieD = punta; rodillaD = doblada }
-            else { pieD = apoyado; rodillaD = recta; pieI = punta; rodillaI = doblada }
-            codoI = p(15f - golpe * 3f, 21f); manoI = p(17f - golpe * 6f, 27f)
-            codoD = p(21f + golpe * 3f, 21f); manoD = p(19f + golpe * 6f, 27f)
+            val desliza = p(18f + mira * (medio / 2f - medio * f), 45f)
+            val punta = p(18f + mira * (-medio / 2f + medio * f), 41f)
+            if (c < 0.5f) { pieI = desliza; pieD = punta } else { pieD = desliza; pieI = punta }
+            // Cabeza abajo, una mano al sombrero y la otra suelta hacia atrás
+            cabeza = p(mira * 2.5f, 1.5f)
+            codoD = p(18f + mira * 9f, 10f); manoD = p(18f + mira * 6f, 2f)
+            codoI = p(18f - mira * 7f, 21f); manoI = p(18f - mira * 11f, 27f + golpe * 2f)
+        }
+        if (giroMJ) { // vuelta y remate en las puntas
+            val arriba = s > 9.3f
+            pieI = p(15f, if (arriba) 41f else 45f); pieD = p(21f, if (arriba) 41f else 45f)
+            codoD = p(26f, 24f); manoD = p(20f, 29f)
+            codoI = p(7f, 8f); manoI = p(3f, if (arriba) 0f else 16f)
         }
         if (camina && !luna) { // caminata lenta
             pieI = p(18f + sin(t * 4f) * 6f, 45f); pieD = p(18f - sin(t * 4f) * 6f, 45f)
         }
-        var cabeza = p(0f, 0f)
         var guitarra = false
         var sentado = false
         val lado = if (golpe > 0f) 1f else -1f
@@ -2625,6 +2640,7 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
             animo == 3 -> listOf(0, 3, 4, 10)[(ritmo.fase / 25f).toInt() % 4]
             else -> estilo
         }
+        if (paso >= 0 && paso != 9) { cadera += golpe * 1.5f; cabeza = p(golpe * 1.2f, abs(golpe)) }
         when (paso) {
             8 -> { // Rockea: guitarra y cabeza
                 guitarra = true
@@ -2689,6 +2705,14 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
             codoI = p(8f, 4f); manoI = p(17f, 4f); codoD = p(28f, 3f); manoD = p(19f, 4f)
             rodillaD = p(30f, 36f); pieD = p(20f, 39f)
         }
+        fun fluido(id: Int, meta: Offset): Offset {
+            val antes = suave.puntos[id] ?: meta
+            val nuevo = antes + (meta - antes) * 0.35f
+            suave.puntos[id] = nuevo
+            return nuevo
+        }
+        codoI = fluido(0, codoI); manoI = fluido(1, manoI); codoD = fluido(2, codoD); manoD = fluido(3, manoD)
+        if (!luna) { pieI = fluido(4, pieI); pieD = fluido(5, pieD) }
         // Sentado, la cadera baja hasta el suelo
         val baja = if (sentado) 11f else 0f
         fun cuerpo(tinta: Color, extra: Float) {
@@ -2699,8 +2723,18 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
             val sube = p(0f, bote)
             drawCircle(tinta, (5f + extra / 2f) * u, p(18f + mira, 6f - bote + baja) + cabeza)
             drawRect(tinta, p(12.5f - extra / 2f, 12f - bote + baja - extra / 2f), Size((11f + extra) * u, (20f + extra) * u))
-            linea(caderaI, rodillaI, 3.5f); linea(rodillaI, pieI, 3.5f)
-            linea(caderaD, rodillaD, 3.5f); linea(rodillaD, pieD, 3.5f)
+            fun pierna(desde: Offset, pie: Offset, rodilla: Offset, lado: Float) {
+                val medio = (desde + pie) / 2f
+                val doble = if (mira != 0f) mira else lado
+                val flexion = kotlin.math.sqrt((56f * u * u - (pie - desde).getDistanceSquared() / 4f).coerceAtLeast(0f))
+                val junta = if (sentado || acostado) rodilla else medio + p(doble * flexion / u, 0f)
+                linea(desde, junta, 3.5f); linea(junta, pie, 3.5f)
+                linea(pie, pie + p(doble * 3.5f, if (pie.y < 44f * u) 3f else 0f), 3.5f)
+                if (fuera && tinta == negro) drawLine(Color.White, pie + (junta - pie) * 0.25f, pie,
+                    strokeWidth = 2.5f * u, cap = StrokeCap.Round)
+            }
+            pierna(caderaI, pieI, rodillaI, -1f)
+            pierna(caderaD, pieD, rodillaD, 1f)
             val alto = p(0f, baja)
             linea(hombroI, codoI - sube + alto, 3f); linea(codoI - sube + alto, manoI - sube + alto, 3f)
             linea(hombroD, codoD - sube + alto, 3f); linea(codoD - sube + alto, manoD - sube + alto, 3f)
@@ -2708,13 +2742,20 @@ private fun Monito(casa: Offset, pista: Offset, medida: IntSize, borde: Color, t
                 linea(pieI, pieI + p(mira * 3f, 0f), 3.5f); linea(pieD, pieD + p(mira * 3f, 0f), 3.5f)
             }
         }
-        val vuelta = if (paso == 5) cos(ritmo.fase) else 1f
+        val vuelta = if (giroMJ && s < 9.3f) cos((s - 8.5f) * 15.7f) else if (paso == 5) cos(ritmo.fase) else 1f
         scale(vuelta, 1f, p(18f, 24f)) { translate(0f, if (acostado) 16f * u else 0f) { rotate(if (acostado) -90f else 0f, p(18f, 24f)) {
             if (fuera || sonando) cuerpo(borde, 2f)
             cuerpo(negro, 0f)
             if (fuera || sonando) {
                 drawCircle(Color.White, 1f * u, p(16f + mira * 2.5f, 5.5f - bote + baja) + cabeza)
                 drawCircle(Color.White, 1f * u, p(20f + mira * 2.5f, 5.5f - bote + baja) + cabeza)
+            }
+            if (fuera && !acostado) { // sombrero y guante como Michael Jackson
+                val c = p(18f + mira, 2f - bote + baja) + cabeza
+                drawLine(borde, c + p(-7f, 0f), c + p(7f, 0f), strokeWidth = 2.6f * u, cap = StrokeCap.Round)
+                drawRect(negro, c + p(-4f, -5f), Size(8f * u, 4.5f * u))
+                drawLine(Color.White, c + p(-4f, -1.5f), c + p(4f, -1.5f), strokeWidth = u)
+                drawCircle(Color.White, 2f * u, manoD + p(0f, baja - bote))
             }
             if (guitarra) {
                 drawLine(borde, p(2f, 17f), p(22f, 27f), strokeWidth = 2f * u)
@@ -2816,6 +2857,7 @@ private fun Visualizador(
     }
 
     var casa by remember { mutableStateOf(Offset.Zero) }
+    var monitoFuera by remember { mutableStateOf(false) }
     var pista by remember { mutableStateOf(Offset.Zero) }
     var medida by remember { mutableStateOf(IntSize.Zero) }
     val puntos = LocalDensity.current.density
@@ -2854,7 +2896,7 @@ private fun Visualizador(
         val caja = Modifier.fillMaxWidth().weight(1f).onGloballyPositioned {
             pista = it.positionInRoot()
             medida = it.size
-        }
+        }.padding(bottom = if (monitoFuera) 48.dp else 0.dp)
         if (completa) {
             Box(caja)
             Dialog(onDismissRequest = { completa = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -2879,7 +2921,7 @@ private fun Visualizador(
             Control(1, tocando, colores[1], onSiguiente)
         }
     }
-    Monito(casa, pista, medida, colores[1], t, nivel, titulo, genero, tocando)
+    Monito(casa, pista, medida, colores[1], t, nivel, titulo, genero, tocando) { monitoFuera = it }
     }
 }
 """
